@@ -2,8 +2,8 @@ name: Ariina BTC Bot
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '17 * * * *'
+
+  
 jobs:
   run-bot:
     runs-on: ubuntu-latest
