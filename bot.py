@@ -143,7 +143,7 @@ def report(candles):
     # No forced direction when indicators are tied or price is unusually flat.
     if score >= 2:
         bias = 'ВВЕРХ'
-        target = min(high4, price + atr * 1.5)
+        target = max(price, high1) + atr * 0.75
         confirm = high1
         cancel = low1
         condition = f'Подтверждение: закрытие 5м выше {confirm:,.0f}; отмена ниже {cancel:,.0f}.'
@@ -151,7 +151,7 @@ def report(candles):
         alternative = 'Альтернатива: уход ниже поддержки меняет уклон.'
     elif score <= -2:
         bias = 'ВНИЗ'
-        target = max(low4, price - atr * 1.5)
+        target = min(price, low1) - atr * 0.75
         confirm = low1
         cancel = high1
         condition = f'Подтверждение: закрытие 5м ниже {confirm:,.0f}; отмена выше {cancel:,.0f}.'
