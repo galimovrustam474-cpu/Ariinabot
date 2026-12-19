@@ -17,9 +17,9 @@ jobs:
           python-version: '3.11'
 
       - name: Check Izaura syntax
-        run: python -m py_compile bottest.py
+        run: python -m py_compile Bottest.py
 
       - name: Test Kraken without Telegram
         env:
           DRY_RUN: '1'
-        run: python bottest.py
+        run: python Bottest.py
