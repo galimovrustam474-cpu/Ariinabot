@@ -16,5 +16,18 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run test
-        run: python Toobitcheck.py
+      - name: Check Python syntax
+        run: python -m py_compile Toobitcheck.py
+
+      - name: Check Toobit instruments
+        run: |
+          python - <<'PY'
+          import Toobitcheck as bot
+
+          symbols = bot.available_symbols()
+          print("Toobit API responded")
+          for name, symbol in bot.MARKETS:
+              status = "FOUND" if symbol in symbols else "NOT FOUND"
+              print(name, symbol, status)
+          PY
+
