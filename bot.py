@@ -1,4 +1,4 @@
-"""Ariina BTC: directional forecast next 30–60 min (strict v4.2)
+"""Ariina BTC: directional forecast next 30–60 min (strict v4.3)
 Python standard library only.
 Environment: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 Optional: BOT_DRY_RUN=1, BOT_PAIR=XBTUSDT, BOT_DATA_DIR=.
@@ -35,7 +35,7 @@ COLUMNS = [
 def get_json(url, data=None):
     body = urllib.parse.urlencode(data).encode() if data else None
     req = urllib.request.Request(
-        url, data=body, headers={"User-Agent": "AriinaBTC/4.2"}
+        url, data=body, headers={"User-Agent": "AriinaBTC/4.3"}
     )
     with urllib.request.urlopen(req, timeout=25) as response:
         return json.load(response)
@@ -170,6 +170,7 @@ def is_bearish(c):
 
 
 def detect_patterns(m5):
+    """Паттерны с взаимоисключением (молот и пинбар не копятся вместе)."""
     patterns = []
     if len(m5) < 8:
         return patterns
@@ -179,44 +180,46 @@ def detect_patterns(m5):
     avg_vol = sum(x["v"] for x in m5[-12:]) / 12
     vol_ok = c["v"] > avg_vol * 1.15
 
-    # Бычье поглощение
+    # Сначала поглощения (самые сильные)
     if (is_bearish(b) and is_bullish(c)
             and c["c"] >= b["o"] and c["o"] <= b["c"]
             and body(c) > body(b) * 1.15 and vol_ok):
         strength = 3 if c["v"] > avg_vol * 1.6 else 2
         patterns.append(("Бычье поглощение", strength, 1))
+        return patterns
 
-    # Медвежье поглощение
     if (is_bullish(b) and is_bearish(c)
             and c["c"] <= b["o"] and c["o"] >= b["c"]
             and body(c) > body(b) * 1.15 and vol_ok):
         strength = 3 if c["v"] > avg_vol * 1.6 else 2
         patterns.append(("Медвежье поглощение", strength, -1))
+        return patterns
 
-    # Молот
-    if (lower_wick(c) > body(c) * 2.2
-            and upper_wick(c) < body(c) * 0.35
-            and body(c) < avg_body * 1.1 and vol_ok):
+    # Молот / пинбары (взаимоисключающие)
+    is_hammer = (lower_wick(c) > body(c) * 2.2
+                 and upper_wick(c) < body(c) * 0.35
+                 and body(c) < avg_body * 1.1 and vol_ok)
+
+    is_bearish_pin = (upper_wick(c) > body(c) * 2.2
+                      and lower_wick(c) < body(c) * 0.35
+                      and body(c) < avg_body * 1.1 and vol_ok)
+
+    is_bullish_pin = (lower_wick(c) > body(c) * 2.5
+                      and upper_wick(c) < body(c) * 0.3 and vol_ok)
+
+    if is_hammer:
         patterns.append(("Молот", 2 if c["v"] > avg_vol * 1.4 else 1, 1))
-
-    # Медвежий пинбар
-    if (upper_wick(c) > body(c) * 2.2
-            and lower_wick(c) < body(c) * 0.35
-            and body(c) < avg_body * 1.1 and vol_ok):
+    elif is_bullish_pin:
+        patterns.append(("Бычий пинбар", 2, 1))
+    elif is_bearish_pin:
         patterns.append(("Медвежий пинбар", 2 if c["v"] > avg_vol * 1.4 else 1, -1))
 
-    # Бычий пинбар
-    if (lower_wick(c) > body(c) * 2.5
-            and upper_wick(c) < body(c) * 0.3 and vol_ok):
-        patterns.append(("Бычий пинбар", 2, 1))
-
-    # Три солдата
+    # Три солдата / вороны
     if (is_bullish(a) and is_bullish(b) and is_bullish(c)
             and c["c"] > b["c"] > a["c"]
             and body(c) > avg_body * 0.8 and vol_ok):
         patterns.append(("Три солдата", 2, 1))
 
-    # Три вороны
     if (is_bearish(a) and is_bearish(b) and is_bearish(c)
             and c["c"] < b["c"] < a["c"]
             and body(c) > avg_body * 0.8 and vol_ok):
@@ -293,50 +296,59 @@ def make_report(m5, h1, h4, d1):
     pattern_score = sum(p[1] * p[2] for p in patterns)
     score += pattern_score * 1.3
 
+    # Небольшой вес зон высокого объёма
+    nodes = volume_nodes(m5[-36:], bins=16)
+    if nodes:
+        nearest = min(nodes, key=lambda x: abs(x - price))
+        dist = abs(nearest - price) / price
+        if dist < 0.0018:
+            if score > 0:
+                score += 0.7
+            elif score < 0:
+                score -= 0.7
+
     # --- Жёсткая логика направления ---
     raw_direction = 0
-    if score >= 6.5:
+    if score >= 7.0:
         raw_direction = 1
-    elif score <= -6.5:
+    elif score <= -7.0:
         raw_direction = -1
-    elif score >= 3.8:
+    elif score >= 4.2:
         raw_direction = 1
-    elif score <= -3.8:
+    elif score <= -4.2:
         raw_direction = -1
 
-    # Если 5м сильно противоречит — сбрасываем или ослабляем
+    # Конфликт с 5м — почти всегда сбрасываем
     m5_trend = trends[3]
     if raw_direction != 0 and m5_trend != 0 and m5_trend != raw_direction:
-        # конфликт с 5м
-        if abs(score) < 7.5:
-            raw_direction = 0          # сбрасываем в боковик
+        if abs(score) < 8.5:
+            raw_direction = 0
         else:
-            score *= 0.6               # сильно режем силу
+            score *= 0.55
+
+    # Без паттерна направление только при очень сильном score
+    if raw_direction != 0 and not patterns and abs(score) < 8.0:
+        raw_direction = 0
 
     if raw_direction > 0:
         direction = 1
-        strength = "высокая" if abs(score) >= 7 else "умеренная"
+        strength = "высокая" if abs(score) >= 8 else "умеренная"
     elif raw_direction < 0:
         direction = -1
-        strength = "высокая" if abs(score) >= 7 else "умеренная"
+        strength = "высокая" if abs(score) >= 8 else "умеренная"
     else:
         direction = 0
         strength = "низкая"
 
-    # Диапазон движения
+    # Диапазон
     move = max(a5 * math.sqrt(5), price * 0.0011)
     projected = price + direction * move * min(abs(score) / 9.0, 1.0)
 
-    # Уровни
-    nodes = volume_nodes(m5[-36:], bins=16)
     swing_high, swing_low = swing_levels(m5, 18)
-
-    # Более стабильные support / resistance
     recent = m5[-16:]
     support = min(x["l"] for x in recent)
     resistance = max(x["h"] for x in recent)
 
-    # Подстраховка: projected должен быть по правильную сторону
     if direction > 0:
         projected = max(projected, resistance + move * 0.15)
         low = price - move * 0.7
@@ -362,7 +374,7 @@ def make_report(m5, h1, h4, d1):
 
     lines = [
         "АРИИНА | BTC/USDT",
-        "НАПРАВЛЕНИЕ НА БЛИЖАЙШИЕ 30–60 МИН (строгая v4.2)",
+        "НАПРАВЛЕНИЕ НА БЛИЖАЙШИЕ 30–60 МИН (строгая v4.3)",
         "",
         f"Составлен: {now:%d.%m %H:%M} МСК | актуально примерно до {until:%H:%M} МСК",
         f"Цена: {money(price)} USDT",
@@ -395,7 +407,7 @@ def make_report(m5, h1, h4, d1):
         lines.append(f"  Отмена: уверенное закрытие выше {money(resistance)}")
     else:
         lines.append(f"  Боковик пока цена между {money(support)} и {money(resistance)}")
-        lines.append("  Направление появится только при сильном согласии + паттерне")
+        lines.append("  Направление только при сильном согласии таймфреймов + подтверждённом паттерне")
 
     if patterns:
         pat_text = "; ".join(f"{p[0]} (сила {p[1]})" for p in patterns)
@@ -531,15 +543,16 @@ def main():
     if not TOKEN or not CHAT_ID:
         raise RuntimeError("Нужны TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID")
 
-    history.append(prediction)
-    save_history(history)
-
+    # Сначала пытаемся отправить, потом пишем в историю
     response = get_json(
         f"https://api.telegram.org/bot{TOKEN}/sendMessage",
         {"chat_id": CHAT_ID, "text": report}
     )
     if not response.get("ok"):
         raise RuntimeError("Telegram не подтвердил отправку")
+
+    history.append(prediction)
+    save_history(history)
 
     print("Прогноз отправлен; журнал обновлён")
 
