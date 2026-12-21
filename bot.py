@@ -310,7 +310,7 @@ def make_report(m15, m5, h1, h4, d1):
             elif score < 0:
                 score -= 0.6
 
-    # Объём (смотрим и 15м, и 5м для шока)
+    # Объём
     vol_1h = sum(x["v"] for x in m15[-4:])
     vol_prev = sum(x["v"] for x in m15[-8:-4]) if len(m15) >= 8 else vol_1h
     vol_ratio = vol_1h / vol_prev if vol_prev > 0 else 1.0
@@ -359,7 +359,7 @@ def make_report(m15, m5, h1, h4, d1):
         direction = 0
         strength = "низкая"
 
-    # Диапазон (ориентир на 30–60 мин)
+    # Диапазон
     move = max(a15 * math.sqrt(3), price * 0.0012)
     projected = price + direction * move * min(abs(score) / 9.5, 1.0)
 
@@ -556,14 +556,12 @@ def main():
 
     report += "\n" + stats(history)
 
-    # Отправляем в Telegram только раз в час (в начале часа)
-    now = datetime.now(MSK)
-    send_now = now.minute < 8   # отправляем только в первые 8 минут часа
+    # Всегда отправляем при ручном запуске
+    send_now = True
 
     if DRY_RUN:
         print(report)
         print("Тест: Telegram и история не изменены")
-        print(f"Режим отправки: {'ДА' if send_now else 'НЕТ (только анализ)'}")
         return
 
     if not TOKEN or not CHAT_ID:
@@ -578,7 +576,7 @@ def main():
             raise RuntimeError("Telegram не подтвердил отправку")
         print("Прогноз отправлен в Telegram")
     else:
-        print("Анализ выполнен, SMS не отправлялось (не начало часа)")
+        print("Анализ выполнен, SMS не отправлялось")
 
     history.append(prediction)
     save_history(history)
