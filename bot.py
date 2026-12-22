@@ -296,7 +296,7 @@ def make_report(m15, m5, h1, h4, d1):
     pattern_score = sum(p[1] * p[2] for p in patterns)
     score += pattern_score * 1.2
 
-    # Зоны объёма: 12 свечей 15m = 3 часа, ближе к прогнозному окну
+    # Зоны объёма: 12 свечей 15m = 3 часа
     nodes = volume_nodes(m15[-12:], bins=10)
     if nodes:
         nearest = min(nodes, key=lambda x: abs(x - price))
@@ -503,7 +503,7 @@ def evaluate(history, m15):
         if row["status"] != "pending":
             continue
         t0 = int(row["bar_end"])
-        # Оценка через 30 минут после bar_end — соответствует "30-60 мин"
+        # Оценка через 30 минут после bar_end
         t1 = t0 + 1800
         if t1 not in close_by_end:
             if m15[-1]["t"] + 900 > t1:
@@ -536,6 +536,18 @@ def stats(history):
     )
 
 
+def send_telegram(text):
+    if not TOKEN or not CHAT_ID:
+        raise RuntimeError("Нужны TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID")
+    response = get_json(
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        {"chat_id": CHAT_ID, "text": text}
+    )
+    if not response.get("ok"):
+        raise RuntimeError("Telegram не подтвердил отправку")
+    print("Прогноз отправлен в Telegram")
+
+
 def main():
     m15 = candles(15, 40)
     m5 = candles(5, 60)
@@ -556,21 +568,14 @@ def main():
 
     report += "\n" + stats(history)
 
+    # --- ВСЕГДА отправляем в Telegram, даже при ручном/DRY_RUN запуске ---
     if DRY_RUN:
         print(report)
-        print("Тест: Telegram и история не изменены")
+        print("Тест: история не изменена, но сообщение отправляется в Telegram")
+        send_telegram(report)
         return
 
-    if not TOKEN or not CHAT_ID:
-        raise RuntimeError("Нужны TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID")
-
-    response = get_json(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        {"chat_id": CHAT_ID, "text": report}
-    )
-    if not response.get("ok"):
-        raise RuntimeError("Telegram не подтвердил отправку")
-    print("Прогноз отправлен в Telegram")
+    send_telegram(report)
 
     history.append(prediction)
     save_history(history)
