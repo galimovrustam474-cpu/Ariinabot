@@ -11,7 +11,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 SYMBOL = "BTCUSDT"
 INTERVAL = "15m"
-CHECK_EVERY = 1800
+CHECK_EVERY = 900   # каждые 15 минут
 
 HISTORY_FILE = "arina_signals_history.txt"
 KEYS_FILE = "keys.txt"
@@ -174,11 +174,8 @@ def save_history(data):
 # ==================== ЗАПУСК ====================
 def main():
     key_status = "ключ Toobit загружен" if TOOBIT_API_KEY else "ключ Toobit не найден"
-    send_telegram(f"АРИИНА запущена.\n{key_status}\nНачинаю мониторинг BTC 15м.")
+    send_telegram(f"АРИИНА запущена.\n{key_status}\nАнализ каждые 15 минут.")
     print("Бот запущен.")
-
-    last_direction = None
-    last_signal_time = 0
 
     while True:
         try:
@@ -188,35 +185,27 @@ def main():
                 continue
 
             save_history(data)
-            now = time.time()
 
-            if data["direction"] != "БОКОВИК":
-                if data["direction"] != last_direction or (now - last_signal_time) > 3600:
-                    zones = ""
-                    if data["support"]:
-                        zones += f"Поддержка: {data['support']:.0f}\n"
-                    if data["resistance"]:
-                        zones += f"Сопротивление: {data['resistance']:.0f}\n"
-                    pats = ", ".join(data["patterns"]) if data["patterns"] else "нет"
-                    msg = (
-                        f"<b>АРИИНА | BTC/USDT</b>\n"
-                        f"{data['time']}\n"
-                        f"Цена: <b>{data['price']:.0f}</b>\n"
-                        f"Направление: <b>{data['direction']}</b> | сила: {data['strength']}\n"
-                        f"RSI: {data['rsi']:.0f} | Объём: {data['vol_ratio']:.1f}x\n"
-                        f"Паттерны: {pats}\n"
-                        f"{zones}"
-                        f"Основание: {data['reason']}\n"
-                        f"<i>Не гарантия. Только анализ.</i>"
-                    )
-                    send_telegram(msg)
-                    last_direction = data["direction"]
-                    last_signal_time = now
-                    print("Сигнал:", data["direction"])
+            zones = ""
+            if data["support"]:
+                zones += f"Поддержка: {data['support']:.0f}\n"
+            if data["resistance"]:
+                zones += f"Сопротивление: {data['resistance']:.0f}\n"
+            pats = ", ".join(data["patterns"]) if data["patterns"] else "нет"
 
-            elif last_direction not in (None, "БОКОВИК"):
-                send_telegram(f"АРИИНА: вернулись в боковик. Цена {data['price']:.0f}")
-                last_direction = "БОКОВИК"
+            msg = (
+                f"<b>АРИИНА | BTC/USDT</b>\n"
+                f"{data['time']}\n"
+                f"Цена: <b>{data['price']:.0f}</b>\n"
+                f"Направление: <b>{data['direction']}</b> | сила: {data['strength']}\n"
+                f"RSI: {data['rsi']:.0f} | Объём: {data['vol_ratio']:.1f}x\n"
+                f"Паттерны: {pats}\n"
+                f"{zones}"
+                f"Основание: {data['reason']}\n"
+                f"<i>Не гарантия. Только анализ.</i>"
+            )
+            send_telegram(msg)
+            print("Анализ отправлен:", data["direction"])
 
         except Exception as e:
             print("Ошибка:", e)
