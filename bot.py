@@ -1,6 +1,8 @@
 import time
-import requests
 import os
+import json
+import urllib.request
+import urllib.parse
 from datetime import datetime
 
 # ==================== НАСТРОЙКИ ====================
@@ -9,7 +11,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 SYMBOL = "BTCUSDT"
 INTERVAL = "15m"
-CHECK_EVERY = 1800   # каждые 30 минут анализ
+CHECK_EVERY = 1800
 
 HISTORY_FILE = "arina_signals_history.txt"
 KEYS_FILE = "keys.txt"
@@ -33,18 +35,19 @@ def send_telegram(text):
         print("Нет TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    data = urllib.parse.urlencode({"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}).encode()
     try:
-        requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}, timeout=10)
+        req = urllib.request.Request(url, data=data)
+        urllib.request.urlopen(req, timeout=10)
     except Exception as e:
         print("Ошибка Telegram:", e)
 
 # ==================== ДАННЫЕ ====================
 def get_klines(limit=120):
-    url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": SYMBOL, "interval": INTERVAL, "limit": limit}
+    url = f"https://api.binance.com/api/v3/klines?symbol={SYMBOL}&interval={INTERVAL}&limit={limit}"
     try:
-        r = requests.get(url, params=params, timeout=10)
-        return r.json()
+        with urllib.request.urlopen(url, timeout=10) as response:
+            return json.loads(response.read().decode())
     except:
         return []
 
@@ -81,38 +84,28 @@ def detect_patterns(klines):
     body = abs(close - o)
     upper = h - max(o, close)
     lower = min(o, close) - l
-    avg_body = sum(abs(float(k[4]) - float(k[1])) for k in klines[-10:]) / 10
 
-    # Молот / перевёрнутый молот
     if lower > body * 2 and upper < body * 0.5 and body > 0:
         patterns.append("Молот")
     if upper > body * 2 and lower < body * 0.5 and body > 0:
         patterns.append("Перевёрнутый молот")
-
-    # Поглощение
     if close > o and pc < po and close > po and o < pc:
         patterns.append("Бычье поглощение")
     if close < o and pc > po and close < po and o > pc:
         patterns.append("Медвежье поглощение")
-
-    # Пинбар
     if upper > body * 2.5 and lower < body:
         patterns.append("Медвежий пинбар")
     if lower > body * 2.5 and upper < body:
         patterns.append("Бычий пинбар")
-
     return patterns
 
-# ==================== ЗОНЫ СТОПОВ (приближённо) ====================
+# ==================== ЗОНЫ СТОПОВ ====================
 def stop_zones(klines):
     if len(klines) < 30:
         return None, None
     highs = [float(k[2]) for k in klines[-30:]]
     lows = [float(k[3]) for k in klines[-30:]]
-    # Простые кластеры: недавние экстремумы
-    resistance = max(highs)
-    support = min(lows)
-    return support, resistance
+    return min(lows), max(highs)
 
 # ==================== АНАЛИЗ ====================
 def analyze():
@@ -138,7 +131,6 @@ def analyze():
     strength = "низкая"
     reason = []
 
-    # Мягкие условия + паттерны
     bullish_patterns = any(p in patterns for p in ["Молот", "Бычье поглощение", "Бычий пинбар"])
     bearish_patterns = any(p in patterns for p in ["Перевёрнутый молот", "Медвежье поглощение", "Медвежий пинбар"])
 
