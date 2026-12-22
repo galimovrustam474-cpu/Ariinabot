@@ -1,4 +1,4 @@
-"""Ariina BTC v6.1 — Toobit public API, 15m, расширенные паттерны.
+"""Ariina BTC v6.2 — Toobit public API, 15m, отчёт каждые 30 мин.
 Python standard library only. No API keys required.
 Environment: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 """
@@ -22,7 +22,7 @@ SEND_EVERY = 1800        # отчёт каждые 30 минут
 
 
 def get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "AriinaBTC/6.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "AriinaBTC/6.2"})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
 
@@ -129,21 +129,18 @@ def is_bear(c):
     return float(c[4]) < float(c[1])
 
 
-# ==================== РАСШИРЕННЫЕ ПАТТЕРНЫ ====================
 def detect_patterns(rows):
     pats = []
     if len(rows) < 12:
         return pats
 
-    a, b, c = rows[-4], rows[-3], rows[-2]  # для 3-свечных
-    x, y, z = rows[-3], rows[-2], rows[-1]  # последние три
+    x, y, z = rows[-3], rows[-2], rows[-1]
     last = rows[-1]
-
     avg_body = sum(body(r) for r in rows[-12:]) / 12
     avg_vol = sum(float(r[5]) for r in rows[-12:]) / 12
     vol_ok = float(last[5]) > avg_vol * 1.05
 
-    # --- Поглощения ---
+    # Поглощения
     if (is_bear(y) and is_bull(z)
             and float(z[4]) >= float(y[1]) and float(z[1]) <= float(y[4])
             and body(z) > body(y) * 1.05 and vol_ok):
@@ -153,7 +150,7 @@ def detect_patterns(rows):
           and body(z) > body(y) * 1.05 and vol_ok):
         pats.append(("Медвежье поглощение", 2, -1))
 
-    # --- Молот / падающая звезда ---
+    # Молот / падающая звезда
     if (lower_wick(z) > body(z) * 1.6 and upper_wick(z) < body(z) * 0.6
             and body(z) < avg_body * 1.5 and vol_ok):
         pats.append(("Молот", 2, 1))
@@ -161,13 +158,13 @@ def detect_patterns(rows):
           and body(z) < avg_body * 1.5 and vol_ok):
         pats.append(("Падающая звезда / медвежий пинбар", 2, -1))
 
-    # --- Пинбары (без объёмного фильтра, чтобы не пропускать) ---
+    # Пинбары
     if lower_wick(z) > body(z) * 2.0 and upper_wick(z) < body(z) * 0.4:
         pats.append(("Бычий пинбар", 2, 1))
     elif upper_wick(z) > body(z) * 2.0 and lower_wick(z) < body(z) * 0.4:
         pats.append(("Медвежий пинбар", 2, -1))
 
-    # --- Три белых солдата / три чёрные вороны ---
+    # Три солдата / вороны
     if (is_bull(x) and is_bull(y) and is_bull(z)
             and float(z[4]) > float(y[4]) > float(x[4])
             and body(z) > avg_body * 0.6 and vol_ok):
@@ -177,21 +174,19 @@ def detect_patterns(rows):
           and body(z) > avg_body * 0.6 and vol_ok):
         pats.append(("Три чёрные вороны", 2, -1))
 
-    # --- Утренняя / вечерняя звезда (3 свечи) ---
-    # Утренняя: a - чёрная, b - маленькая/доджи, c - белая, закрытие выше середины a
+    # Утренняя / вечерняя звезда
     if (is_bear(x) and body(y) < avg_body * 0.5 and is_bull(z)
             and float(z[4]) > (float(x[1]) + float(x[4])) / 2):
         pats.append(("Утренняя звезда", 3, 1))
-    # Вечерняя: a - белая, b - маленькая/доджи, c - чёрная, закрытие ниже середины a
     elif (is_bull(x) and body(y) < avg_body * 0.5 and is_bear(z)
           and float(z[4]) < (float(x[1]) + float(x[4])) / 2):
         pats.append(("Вечерняя звезда", 3, -1))
 
-    # --- Доджи (неопределённость) ---
+    # Доджи
     if body(z) < avg_body * 0.15:
         pats.append(("Доджи", 1, 0))
 
-    # Убираем дубли (например, "Молот" и "Бычий пинбар" одновременно)
+    # Убираем дубли
     seen = set()
     unique = []
     for p in pats:
@@ -201,8 +196,7 @@ def detect_patterns(rows):
     return unique
 
 
-# ==================== ТЕПЛОВАЯ КАРТА СТОПОВ ====================
-def stop_heatmap(rows, price, bins=12):
+def stop_heatmap(rows, price, atr_val, bins=12):
     if len(rows) < 20:
         return [], []
     highs = [float(r[2]) for r in rows[-30:]]
@@ -223,6 +217,8 @@ def stop_heatmap(rows, price, bins=12):
         for i, cnt in enumerate(buckets):
             if cnt >= 2:
                 mid = min_v + (i + 0.5) * step
+                if abs(mid - price_ref) < atr_val * 0.4:
+                    continue
                 if above and mid > price_ref:
                     zones.append((mid, cnt))
                 elif not above and mid < price_ref:
@@ -233,7 +229,7 @@ def stop_heatmap(rows, price, bins=12):
     return cluster(highs, price, True), cluster(lows, price, False)
 
 
-def volume_anomalies(rows, price):
+def volume_anomalies(rows, price, atr_val):
     if len(rows) < 20:
         return []
     vols = [float(r[5]) for r in rows[-24:]]
@@ -241,23 +237,28 @@ def volume_anomalies(rows, price):
     anomalies = []
     for r in rows[-24:]:
         if float(r[5]) > avg * 2.5:
-            anomalies.append((float(r[2]) + float(r[3])) / 2)
+            mid = (float(r[2]) + float(r[3])) / 2
+            dist_atr = abs(mid - price) / atr_val if atr_val > 0 else 0
+            anomalies.append((mid, dist_atr))
     if not anomalies:
         return []
-    anomalies.sort()
+    anomalies.sort(key=lambda x: x[0])
     clustered = []
     cur = [anomalies[0]]
     for a in anomalies[1:]:
-        if abs(a - cur[-1]) / price < 0.002:
+        if abs(a[0] - cur[-1][0]) / price < 0.002:
             cur.append(a)
         else:
-            clustered.append(sum(cur) / len(cur))
+            avg_mid = sum(x[0] for x in cur) / len(cur)
+            avg_dist = sum(x[1] for x in cur) / len(cur)
+            clustered.append((avg_mid, avg_dist))
             cur = [a]
-    clustered.append(sum(cur) / len(cur))
+    avg_mid = sum(x[0] for x in cur) / len(cur)
+    avg_dist = sum(x[1] for x in cur) / len(cur)
+    clustered.append((avg_mid, avg_dist))
     return clustered[:3]
 
 
-# ==================== АНАЛИЗ ====================
 def make_report():
     rows = get_klines(120)
     closes = [float(x[4]) for x in rows]
@@ -293,7 +294,6 @@ def make_report():
         score -= 0.8
 
     patterns = detect_patterns(rows)
-    # Доджи (направление 0) не влияет на score, но показывается
     pat_score = sum(p[1] * p[2] for p in patterns if p[2] != 0)
     score += pat_score * 1.5
 
@@ -358,8 +358,8 @@ def make_report():
         high = max(float(x[2]) for x in recent6)
         projected = price
 
-    stops_above, stops_below = stop_heatmap(rows, price)
-    vol_anom = volume_anomalies(rows, price)
+    stops_above, stops_below = stop_heatmap(rows, price, a15)
+    vol_anom = volume_anomalies(rows, price, a15)
 
     now = datetime.now(MSK)
     until = now + timedelta(minutes=45)
@@ -372,7 +372,7 @@ def make_report():
 
     lines = [
         "АРИИНА | BTC/USDT (Toobit)",
-        "НАПРАВЛЕНИЕ НА 30–60 МИН (v6.1 — 15м)",
+        "НАПРАВЛЕНИЕ НА 30–60 МИН (v6.2 — 15м)",
         "",
         f"Составлен: {now:%d.%m %H:%M} МСК | до {until:%H:%M} МСК",
         f"Цена: {money(price)} USDT",
@@ -403,8 +403,10 @@ def make_report():
 
     if vol_anom:
         lines.append("")
-        lines.append("ОБЪЁМНЫЕ АНОМАЛИИ (уровни):")
-        lines.append("  " + ", ".join(money(v) for v in vol_anom))
+        lines.append("ОБЪЁМНЫЕ АНОМАЛИИ:")
+        for v, dist in vol_anom:
+            side = "выше" if v > price else "ниже"
+            lines.append(f"  {money(v)} ({side} цены, {dist:.1f} ATR)")
 
     lines.append("")
     lines.append("СЦЕНАРИИ:")
@@ -429,7 +431,7 @@ def make_report():
     lines += [
         "",
         f"Основания: 1ч {lab(t_1h)}, 4ч {lab(t_4h)}, 15м {lab(t_15m)}; "
-        f"RSI {r:.0f}, Δ≈1ч {momentum*100:+.2f}%, объём {vol_1h:.2f} BTC ({vol_ratio:.1f}×)",
+        f"RSI {r:.0f}, Δ≈1ч {momentum*100:+.2f}%, объём {vol_1h:.1f} BTC ({vol_ratio:.1f}×)",
         f"ATR(15м): {a15:.1f} USDT",
     ]
 
@@ -454,10 +456,10 @@ def make_report():
 
 
 def main():
-    print("Ариина v6.1 (Toobit public) запущена.")
+    print("Ариина v6.2 (Toobit public) запущена.")
     try:
         send_telegram(
-            "АРИИНА v6.1 запущена.\n"
+            "АРИИНА v6.2 запущена.\n"
             "Источник: Toobit (публичные данные, без ключей)\n"
             "Анализ каждые 15 минут, отчёт каждые 30 минут.\n"
             "Паттерны: поглощения, молот, пинбары, 3 солдата/вороны, утренняя/вечерняя звезда, доджи."
