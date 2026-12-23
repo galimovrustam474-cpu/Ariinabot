@@ -1,4 +1,4 @@
-"""Ariina BTC v6.2 — Toobit public API, 15m, отчёт каждые 30 мин.
+"""Ariina BTC v6.3 — Toobit public API, 15m, один запуск = один отчёт.
 Python standard library only. No API keys required.
 Environment: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 """
@@ -6,7 +6,6 @@ Environment: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 import json
 import math
 import os
-import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -17,12 +16,10 @@ MSK = timezone(timedelta(hours=3))
 
 SYMBOL = "BTCUSDT"
 INTERVAL = "15m"
-ANALYZE_EVERY = 900      # анализ каждые 15 минут
-SEND_EVERY = 1800        # отчёт каждые 30 минут
 
 
 def get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "AriinaBTC/6.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "AriinaBTC/6.3"})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
 
@@ -133,14 +130,12 @@ def detect_patterns(rows):
     pats = []
     if len(rows) < 12:
         return pats
-
     x, y, z = rows[-3], rows[-2], rows[-1]
     last = rows[-1]
     avg_body = sum(body(r) for r in rows[-12:]) / 12
     avg_vol = sum(float(r[5]) for r in rows[-12:]) / 12
     vol_ok = float(last[5]) > avg_vol * 1.05
 
-    # Поглощения
     if (is_bear(y) and is_bull(z)
             and float(z[4]) >= float(y[1]) and float(z[1]) <= float(y[4])
             and body(z) > body(y) * 1.05 and vol_ok):
@@ -150,7 +145,6 @@ def detect_patterns(rows):
           and body(z) > body(y) * 1.05 and vol_ok):
         pats.append(("Медвежье поглощение", 2, -1))
 
-    # Молот / падающая звезда
     if (lower_wick(z) > body(z) * 1.6 and upper_wick(z) < body(z) * 0.6
             and body(z) < avg_body * 1.5 and vol_ok):
         pats.append(("Молот", 2, 1))
@@ -158,13 +152,11 @@ def detect_patterns(rows):
           and body(z) < avg_body * 1.5 and vol_ok):
         pats.append(("Падающая звезда / медвежий пинбар", 2, -1))
 
-    # Пинбары
     if lower_wick(z) > body(z) * 2.0 and upper_wick(z) < body(z) * 0.4:
         pats.append(("Бычий пинбар", 2, 1))
     elif upper_wick(z) > body(z) * 2.0 and lower_wick(z) < body(z) * 0.4:
         pats.append(("Медвежий пинбар", 2, -1))
 
-    # Три солдата / вороны
     if (is_bull(x) and is_bull(y) and is_bull(z)
             and float(z[4]) > float(y[4]) > float(x[4])
             and body(z) > avg_body * 0.6 and vol_ok):
@@ -174,7 +166,6 @@ def detect_patterns(rows):
           and body(z) > avg_body * 0.6 and vol_ok):
         pats.append(("Три чёрные вороны", 2, -1))
 
-    # Утренняя / вечерняя звезда
     if (is_bear(x) and body(y) < avg_body * 0.5 and is_bull(z)
             and float(z[4]) > (float(x[1]) + float(x[4])) / 2):
         pats.append(("Утренняя звезда", 3, 1))
@@ -182,11 +173,9 @@ def detect_patterns(rows):
           and float(z[4]) < (float(x[1]) + float(x[4])) / 2):
         pats.append(("Вечерняя звезда", 3, -1))
 
-    # Доджи
     if body(z) < avg_body * 0.15:
         pats.append(("Доджи", 1, 0))
 
-    # Убираем дубли
     seen = set()
     unique = []
     for p in pats:
@@ -372,7 +361,7 @@ def make_report():
 
     lines = [
         "АРИИНА | BTC/USDT (Toobit)",
-        "НАПРАВЛЕНИЕ НА 30–60 МИН (v6.2 — 15м)",
+        "НАПРАВЛЕНИЕ НА 30–60 МИН (v6.3 — 15м)",
         "",
         f"Составлен: {now:%d.%m %H:%M} МСК | до {until:%H:%M} МСК",
         f"Цена: {money(price)} USDT",
@@ -456,34 +445,18 @@ def make_report():
 
 
 def main():
-    print("Ариина v6.2 (Toobit public) запущена.")
+    """Один запуск = один анализ = одно сообщение. Без бесконечного цикла."""
+    print("Ариина v6.3: одиночный запуск.")
     try:
-        send_telegram(
-            "АРИИНА v6.2 запущена.\n"
-            "Источник: Toobit (публичные данные, без ключей)\n"
-            "Анализ каждые 15 минут, отчёт каждые 30 минут.\n"
-            "Паттерны: поглощения, молот, пинбары, 3 солдата/вороны, утренняя/вечерняя звезда, доджи."
-        )
+        report = make_report()
+        send_telegram(report)
+        print("Отчёт отправлен.")
     except Exception as e:
-        print("Стартовое сообщение не ушло:", e)
-
-    last_send = 0
-
-    while True:
+        print("Ошибка:", e)
         try:
-            now = time.time()
-            if now - last_send >= SEND_EVERY:
-                report = make_report()
-                send_telegram(report)
-                last_send = now
-                print(f"[{datetime.now(MSK):%H:%M}] Отчёт отправлен")
-        except Exception as e:
-            print("Ошибка:", e)
-            try:
-                send_telegram(f"⚠ Ариина: ошибка анализа\n{e}")
-            except Exception:
-                pass
-        time.sleep(ANALYZE_EVERY)
+            send_telegram(f"⚠ Ариина: ошибка анализа\n{e}")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
