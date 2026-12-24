@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
 CHAT = os.getenv('TELEGRAM_CHAT_ID', '')
-GH_TOKEN = os.getenv('GITHUB_TOKEN', '')
+GH_TOKEN = os.getenv('GITHUB_TOKEN', '') or os.getenv('GH_TOKEN', '')
 REPO = os.getenv('GITHUB_REPOSITORY', '')
 BRANCH = os.getenv('GITHUB_REF_NAME', 'main')
 MANUAL = os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch' or os.getenv('BOT_MANUAL') == '1'
@@ -251,7 +251,7 @@ def load_state():
     if not GH_TOKEN or not REPO:
         # Never silently fall back to ephemeral local files on GitHub Actions.
         if os.getenv('GITHUB_ACTIONS') == 'true':
-            raise RuntimeError('GITHUB_TOKEN and GITHUB_REPOSITORY are required for persistent state')
+            raise RuntimeError('GitHub Actions: missing GITHUB_TOKEN or GITHUB_REPOSITORY. In workflow add env GITHUB_TOKEN: ${{ github.token }}, GITHUB_REPOSITORY: ${{ github.repository }} and permissions contents: write')
         try:
             with open(STATE_PATH, encoding='utf-8') as f:
                 return normalize_state(json.load(f)), None
@@ -316,7 +316,7 @@ def save_state(state, sha):
     data = json.dumps(state, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     if not GH_TOKEN or not REPO:
         if os.getenv('GITHUB_ACTIONS') == 'true':
-            raise RuntimeError('Cannot persist state without GitHub API credentials')
+            raise RuntimeError('Cannot save state: workflow must pass GITHUB_TOKEN and GITHUB_REPOSITORY')
         with open(STATE_PATH, 'w', encoding='utf-8') as f:
             f.write(data.decode('utf-8'))
         return
