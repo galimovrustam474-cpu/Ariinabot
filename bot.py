@@ -1,3 +1,4 @@
+
 """Ariina BTC v8.2 repaired. Python standard library only.
 
 Scheduled run every 15m; regular reports at closed :00/:30 candles;
@@ -249,9 +250,11 @@ def load_state():
     if DRY:
         return default_state(), None
     if not GH_TOKEN or not REPO:
-        # Never silently fall back to ephemeral local files on GitHub Actions.
         if os.getenv('GITHUB_ACTIONS') == 'true':
-            raise RuntimeError('GitHub Actions: missing GITHUB_TOKEN or GITHUB_REPOSITORY. In workflow add env GITHUB_TOKEN: ${{ github.token }}, GITHUB_REPOSITORY: ${{ github.repository }} and permissions contents: write')
+            raise RuntimeError(
+                'GitHub Actions: missing GITHUB_TOKEN or GITHUB_REPOSITORY. '
+                'Workflow must provide token, repository and contents: write'
+            )
         try:
             with open(STATE_PATH, encoding='utf-8') as f:
                 return normalize_state(json.load(f)), None
@@ -283,10 +286,14 @@ def merge_predictions(remote_preds, local_preds):
                 old[flag] = p[flag]
                 if target_flag in p:
                     old[target_flag] = p[target_flag]
-        # Keep a horizon pending only if neither side has evaluated it.
-        old['left'] = [m for m in (30, 60) if
-                       'correct_at_' + str(m) not in old and
-                       m in set(old.get('left', [30, 60])) | set(p.get('left', [30, 60]))]
+        old['left'] = [
+            m for m in (30, 60)
+            if 'correct_at_' + str(m) not in old
+            and m in (
+                set(old.get('left', [30, 60]))
+                | set(p.get('left', [30, 60]))
+            )
+        ]
     return sorted(by_t.values(), key=lambda p: p['t'])[-MAX_HISTORY:]
 
 
@@ -300,8 +307,17 @@ def merge_states(remote, local):
         sent[k] = max(sent.get(k, 0), v)
     merged['sent'] = sent
     lr, ll = remote.get('last_regular_slot'), local.get('last_regular_slot')
-    merged['last_regular_slot'] = max(x for x in (lr, ll) if x is not None) if lr is not None or ll is not None else None
-    lp = [x for x in (remote.get('last_prediction'), local.get('last_prediction')) if x is not None]
+    merged['last_regular_slot'] = (
+        max(x for x in (lr, ll) if x is not None)
+        if lr is not None or ll is not None else None
+    )
+    lp = [
+        x for x in (
+            remote.get('last_prediction'),
+            local.get('last_prediction')
+        )
+        if x is not None
+    ]
     merged['last_prediction'] = max(lp, key=int) if lp else None
     recompute_stats(merged)
     return merged
@@ -311,17 +327,27 @@ def save_state(state, sha):
     if DRY:
         return
     state = normalize_state(state)
-    state['predictions'] = sorted(state['predictions'], key=lambda p: p['t'])[-MAX_HISTORY:]
+    state['predictions'] = sorted(
+        state['predictions'], key=lambda p: p['t']
+    )[-MAX_HISTORY:]
     recompute_stats(state)
-    data = json.dumps(state, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    data = json.dumps(
+        state, ensure_ascii=False, separators=(',', ':')
+    ).encode('utf-8')
     if not GH_TOKEN or not REPO:
         if os.getenv('GITHUB_ACTIONS') == 'true':
-            raise RuntimeError('Cannot save state: workflow must pass GITHUB_TOKEN and GITHUB_REPOSITORY')
+            raise RuntimeError(
+                'Cannot save state: workflow must pass '
+                'GITHUB_TOKEN and GITHUB_REPOSITORY'
+            )
         with open(STATE_PATH, 'w', encoding='utf-8') as f:
             f.write(data.decode('utf-8'))
         return
-    payload = {'message': 'Update Ariina BTC state [skip ci]',
-               'content': base64.b64encode(data).decode('ascii'), 'branch': BRANCH}
+    payload = {
+        'message': 'Update Ariina BTC state [skip ci]',
+        'content': base64.b64encode(data).decode('ascii'),
+        'branch': BRANCH
+    }
     if sha:
         payload['sha'] = sha
     for attempt in range(3):
@@ -331,13 +357,20 @@ def save_state(state, sha):
         except urllib.error.HTTPError as e:
             if e.code not in (409, 422) or attempt == 2:
                 raise
-            obj = http_json(state_url() + '?' + urllib.parse.urlencode({'ref': BRANCH}),
-                            headers=gh_headers())
-            remote = json.loads(base64.b64decode(obj['content']).decode('utf-8'))
+            obj = http_json(
+                state_url() + '?' + urllib.parse.urlencode({'ref': BRANCH}),
+                headers=gh_headers()
+            )
+            remote = json.loads(
+                base64.b64decode(obj['content']).decode('utf-8')
+            )
             state = merge_states(remote, state)
             payload['sha'] = obj['sha']
-            payload['content'] = base64.b64encode(json.dumps(
-                state, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).decode('ascii')
+            payload['content'] = base64.b64encode(
+                json.dumps(
+                    state, ensure_ascii=False, separators=(',', ':')
+                ).encode('utf-8')
+            ).decode('ascii')
 
 
 def evaluate(state, rows):
@@ -351,13 +384,14 @@ def evaluate(state, rows):
                 continue
             end = p['t'] + minutes * 60
             if end not in by_end:
-                # Preserve unverified forecasts. Missing historical data is NOT a loss.
                 pending.append(minutes)
                 continue
             actual = by_end[end]
             delta = actual / p['price'] - 1
             real = 1 if delta > 0.0008 else -1 if delta < -0.0008 else 0
-            p['correct_at_' + key] = (real == p.get('direction', 0))
+            p['correct_at_' + key] = (
+                real == p.get('direction', 0)
+            )
             if p.get('direction', 0) > 0:
                 p['target_hit_at_' + key] = actual >= p['target']
             elif p.get('direction', 0) < 0:
@@ -365,8 +399,10 @@ def evaluate(state, rows):
         p['left'] = pending
         if pending and now > p['t'] + max(pending) * 60 + 86400:
             p['unverified'] = True
-    # Keep evaluated forecasts, not just unfinished ones.
-    state['predictions'] = sorted(state.get('predictions', []), key=lambda p: p['t'])[-MAX_HISTORY:]
+    state['predictions'] = sorted(
+        state.get('predictions', []),
+        key=lambda p: p['t']
+    )[-MAX_HISTORY:]
     recompute_stats(state)
 
 
@@ -374,86 +410,187 @@ def report(r15, r1, r4, rd):
     price = r15[-1]['c']
     bar_end = r15[-1]['t'] + 900
     a = atr(r15)
-    t15, t1, t4, td = trend(r15), trend(r1), trend(r4), trend(rd)
+    t15, t1, t4, td = (
+        trend(r15), trend(r1), trend(r4), trend(rd)
+    )
     closes = [r['c'] for r in r15]
-    e12, e26, rs = ema(closes, 12), ema(closes, 26), rsi(closes)
+    e12, e26, rs = (
+        ema(closes, 12),
+        ema(closes, 26),
+        rsi(closes)
+    )
     mom = (price / closes[-5] - 1) * 100
     vol = sum(r['v'] for r in r15[-4:])
     prev = sum(r['v'] for r in r15[-8:-4])
     ratio = vol / prev if prev else 1.0
     pats = patterns(r15)
-    overheated = rs >= 70 or rs <= 30 or abs(price - e26) >= a * 2.2
+    overheated = (
+        rs >= 70 or rs <= 30
+        or abs(price - e26) >= a * 2.2
+    )
     score = 2 * t15 + 3 * t1 + 3 * t4 + 2 * td
     score += sum(d * strength for _, d, strength in pats)
-    score += 1 if mom >= 0.25 else -1 if mom <= -0.25 else 0
+    score += (
+        1 if mom >= 0.25
+        else -1 if mom <= -0.25
+        else 0
+    )
     direction = 0
-    if score >= 5 and t1 == 1 and t4 >= 0 and td >= 0 and ratio >= 0.3:
+    if (
+        score >= 5 and t1 == 1
+        and t4 >= 0 and td >= 0
+        and ratio >= 0.3
+    ):
         direction = 1
-    elif score <= -5 and t1 == -1 and t4 <= 0 and td <= 0 and ratio >= 0.3:
+    elif (
+        score <= -5 and t1 == -1
+        and t4 <= 0 and td <= 0
+        and ratio >= 0.3
+    ):
         direction = -1
+
     past = r15[-9:-1]
     support = min(x['l'] for x in past)
     resistance = max(x['h'] for x in past)
     target = price + direction * a * math.sqrt(3)
+
     if direction > 0:
         target = max(target, resistance + a * 0.2)
     elif direction < 0:
         target = min(target, support - a * 0.2)
+
     above, below = zones(r15, price, a)
     risk = []
     if overheated:
-        risk.append('перегрев / растяжение; направление не отменено')
+        risk.append(
+            'перегрев / растяжение; направление не отменено'
+        )
     if ratio < 0.3:
         risk.append('очень низкий объём')
     if t1 * t4 == -1:
         risk.append('конфликт H1/H4')
     if td * t4 == -1:
         risk.append('конфликт D1/H4')
+
     lines = [
         'АРИИНА BTC | Toobit | v8.2 исправленная',
-        f'{datetime.now(MSK):%d.%m %H:%M} МСК | свеча {datetime.fromtimestamp(bar_end, MSK):%d.%m %H:%M}',
+        (
+            f'{datetime.now(MSK):%d.%m %H:%M} МСК | '
+            f'свеча {datetime.fromtimestamp(bar_end, MSK):%d.%m %H:%M}'
+        ),
         f'Цена: {price:,.2f} USDT',
-        f'D1 {label(td)} | H4 {label(t4)} | H1 {label(t1)} | 15м {label(t15)}',
+        (
+            f'D1 {label(td)} | H4 {label(t4)} | '
+            f'H1 {label(t1)} | 15м {label(t15)}'
+        ),
         f'ОСНОВНОЙ УКЛОН 30–60м: {label(direction)}',
-        'Риск: ' + ('; '.join(risk) if risk else 'обычный'),
-        f'Поддержка: {fmt(support)} | сопротивление: {fmt(resistance)}',
-        f'RSI {rs:.1f} | EMA12 {fmt(e12)} | EMA26 {fmt(e26)} | ATR15м {a:.1f}',
-        f'Изменение 1ч: {mom:+.2f}% | объём 1ч: {vol:.1f} ({ratio:.2f}x к прошлому часу)',
-        'Паттерны: ' + ('; '.join(x[0] for x in pats) if pats else 'нет'),
+        'Риск: ' + (
+            '; '.join(risk) if risk else 'обычный'
+        ),
+        (
+            f'Поддержка: {fmt(support)} | '
+            f'сопротивление: {fmt(resistance)}'
+        ),
+        (
+            f'RSI {rs:.1f} | EMA12 {fmt(e12)} | '
+            f'EMA26 {fmt(e26)} | ATR15м {a:.1f}'
+        ),
+        (
+            f'Изменение 1ч: {mom:+.2f}% | '
+            f'объём 1ч: {vol:.1f} '
+            f'({ratio:.2f}x к прошлому часу)'
+        ),
+        'Паттерны: ' + (
+            '; '.join(x[0] for x in pats)
+            if pats else 'нет'
+        ),
         'ВОЗМОЖНЫЕ ЗОНЫ СТОПОВ (оценка по свечам):',
-        'Выше: ' + (', '.join(f'{fmt(p)} ({n} кас.)' for p, n in above) if above else 'нет'),
-        'Ниже: ' + (', '.join(f'{fmt(p)} ({n} кас.)' for p, n in below) if below else 'нет'),
+        'Выше: ' + (
+            ', '.join(
+                f'{fmt(p)} ({n} кас.)'
+                for p, n in above
+            ) if above else 'нет'
+        ),
+        'Ниже: ' + (
+            ', '.join(
+                f'{fmt(p)} ({n} кас.)'
+                for p, n in below
+            ) if below else 'нет'
+        ),
     ]
+
     if direction > 0:
-        lines.append(f'Рост после закрепления выше {fmt(resistance)}; цель ≈ {fmt(target)}; отмена ниже {fmt(support)}')
+        lines.append(
+            f'Рост после закрепления выше {fmt(resistance)}; '
+            f'цель ≈ {fmt(target)}; '
+            f'отмена ниже {fmt(support)}'
+        )
     elif direction < 0:
-        lines.append(f'Снижение после закрепления ниже {fmt(support)}; цель ≈ {fmt(target)}; отмена выше {fmt(resistance)}')
+        lines.append(
+            f'Снижение после закрепления ниже {fmt(support)}; '
+            f'цель ≈ {fmt(target)}; '
+            f'отмена выше {fmt(resistance)}'
+        )
     else:
-        lines.append(f'Боковик: ориентир {fmt(support)}–{fmt(resistance)}; пробой выше/ниже диапазона требует подтверждения.')
-    lines.append('Сценарии: вверх при пробое сопротивления; вниз при пробое поддержки; иначе боковик.')
-    lines.append('Реальные заявки и ликвидации не подключены. Не торговая команда.')
-    strong = (direction != 0 and not overheated and ratio >= 1.2 and
-              t1 == direction and t4 in (0, direction) and td in (0, direction) and
-              any(d == direction and strength >= 2 for _, d, strength in pats))
-    return '\n'.join(lines), direction, strong, bar_end, price, target
+        lines.append(
+            f'Боковик: ориентир '
+            f'{fmt(support)}–{fmt(resistance)}; '
+            'пробой диапазона требует подтверждения.'
+        )
+
+    lines.append(
+        'Сценарии: вверх при пробое сопротивления; '
+        'вниз при пробое поддержки; иначе боковик.'
+    )
+    lines.append(
+        'Реальные заявки и ликвидации не подключены. '
+        'Не торговая команда.'
+    )
+
+    strong = (
+        direction != 0
+        and not overheated
+        and ratio >= 1.2
+        and t1 == direction
+        and t4 in (0, direction)
+        and td in (0, direction)
+        and any(
+            d == direction and strength >= 2
+            for _, d, strength in pats
+        )
+    )
+    return (
+        '\n'.join(lines),
+        direction,
+        strong,
+        bar_end,
+        price,
+        target
+    )
 
 
 def decide_notification(state, bar_end, strong, manual=False):
     slot = str(bar_end)
     sent = state.setdefault('sent', {})
+
     if manual:
         return 'manual', 'manual:' + slot
-    # Regular reports only on :00 and :30 candle closes.
+
     if bar_end % 1800 == 0:
         key = 'regular:' + slot
-        if key not in sent and state.get('last_regular_slot') != bar_end // 1800:
+        if (
+            key not in sent
+            and state.get('last_regular_slot')
+            != bar_end // 1800
+        ):
             return 'regular', key
         return None, None
-    # Extraordinary alerts only on intermediate :15 and :45 candles.
+
     if strong:
         key = 'alert:' + slot
         if key not in sent:
             return 'alert', key
+
     return None, None
 
 
@@ -462,42 +599,96 @@ def main():
     r1 = fetch_candles('1h', 3600)
     r4 = fetch_candles('4h', 14400)
     rd = fetch_candles('1d', 86400)
+
     state, sha = load_state()
     evaluate(state, r15)
-    message, direction, strong, bar_end, price, target = report(r15, r1, r4, rd)
+
+    message, direction, strong, bar_end, price, target = report(
+        r15, r1, r4, rd
+    )
+
     now_ts = time.time()
     if now_ts - bar_end > MAX_AGE:
-        print('Last closed 15m candle is stale. No Telegram message sent.')
+        print(
+            'Last closed 15m candle is stale. '
+            'No Telegram message sent.'
+        )
         save_state(state, sha)
         return
+
     for minutes in (30, 60):
         s = state['stats'].get(str(minutes), {})
-        n, correct = s.get('total', 0), s.get('correct', 0)
-        nt, hits = s.get('target_total', 0), s.get('target_hit', 0)
-        message += f'\nИстория {minutes}м: направления {correct}/{n}' if n else f'\nИстория {minutes}м: нет оценок'
+        n = s.get('total', 0)
+        correct = s.get('correct', 0)
+        nt = s.get('target_total', 0)
+        hits = s.get('target_hit', 0)
+
+        if n:
+            message += (
+                f'\nИстория {minutes}м: '
+                f'направления {correct}/{n}'
+            )
+        else:
+            message += (
+                f'\nИстория {minutes}м: нет оценок'
+            )
+
         if nt:
-            message += f'; цели на конечной свече {hits}/{nt}'
+            message += (
+                f'; цели на конечной свече {hits}/{nt}'
+            )
+
     slot = str(bar_end)
-    if state.get('last_prediction') != slot and not any(p.get('t') == bar_end for p in state['predictions']):
-        state['predictions'].append({'t': bar_end, 'price': price, 'target': target,
-                                     'direction': direction, 'left': [30, 60]})
+
+    if (
+        state.get('last_prediction') != slot
+        and not any(
+            p.get('t') == bar_end
+            for p in state['predictions']
+        )
+    ):
+        state['predictions'].append({
+            't': bar_end,
+            'price': price,
+            'target': target,
+            'direction': direction,
+            'left': [30, 60]
+        })
         state['last_prediction'] = slot
+
     cutoff = now_ts - 3 * 86400
-    state['sent'] = {k: v for k, v in state['sent'].items() if v >= cutoff}
-    kind, key = decide_notification(state, bar_end, strong, MANUAL)
+    state['sent'] = {
+        k: v
+        for k, v in state['sent'].items()
+        if v >= cutoff
+    }
+
+    kind, key = decide_notification(
+        state, bar_end, strong, MANUAL
+    )
+
     if kind:
-        prefix = ('РУЧНОЙ ЗАПУСК\n' if kind == 'manual' else
-                  '⚠ ВНЕОЧЕРЕДНОЙ ПАТТЕРН\n' if kind == 'alert' else '')
+        prefix = (
+            'РУЧНОЙ ЗАПУСК\n'
+            if kind == 'manual'
+            else '⚠ ВНЕОЧЕРЕДНОЙ ПАТТЕРН\n'
+            if kind == 'alert'
+            else ''
+        )
         try:
             if telegram(prefix + message):
                 state['sent'][key] = int(time.time())
                 if kind == 'regular':
-                    state['last_regular_slot'] = bar_end // 1800
+                    state['last_regular_slot'] = (
+                        bar_end // 1800
+                    )
         except Exception as e:
             print('Telegram error:', e)
-            # Do not mark as sent; a later run may retry.
     else:
-        print('15m analysis complete; notification not due')
+        print(
+            '15m analysis complete; notification not due'
+        )
+
     save_state(state, sha)
 
 
