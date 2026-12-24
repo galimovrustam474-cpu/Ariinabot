@@ -1,21 +1,38 @@
-name: Ariina BTC Bot
+
+name: Run BTC bot
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '1,16,31,46 * * * *'
 
-  
+permissions:
+  contents: write
+
+concurrency:
+  group: ariina-btc-state
+  cancel-in-progress: false
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Run BTC bot
-        run: python bot.py
 
+      - name: Run BTC bot
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.event.repository.default_branch }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-
+        run: python bot.py
