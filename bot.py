@@ -1,463 +1,401 @@
-"""Ariina BTC v6.3 — Toobit public API, 15m, один запуск = один отчёт.
-Python standard library only. No API keys required.
-Environment: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-"""
+"""Ariina BTC v7.2. Python standard library only.
 
+Schedule ONE workflow every 15 minutes. Reports every 30 minutes.
+Optional: BOT_DRY_RUN=1, BOT_DATA_DIR=., BOT_SYMBOL=BTCUSDT.
+Requires TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID for sending.
+IMPORTANT: BOT_DATA_DIR must be persistent across GitHub Actions runs for
+reliable deduplication, cooldowns and forecast statistics. Otherwise run
+in dry-run until persistent storage is configured.
+"""
+import csv
 import json
 import math
 import os
+import tempfile
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 MSK = timezone(timedelta(hours=3))
-
-SYMBOL = "BTCUSDT"
-INTERVAL = "15m"
-
-
-def get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "AriinaBTC/6.3"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
-
-
-def send_telegram(text):
-    if not TOKEN or not CHAT_ID:
-        print("Нет TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID")
-        return
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    data = urllib.parse.urlencode({
-        "chat_id": CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML"
-    }).encode()
-    req = urllib.request.Request(url, data=data)
-    with urllib.request.urlopen(req, timeout=15) as r:
-        resp = json.load(r)
-    if not resp.get("ok"):
-        raise RuntimeError(f"Telegram: {resp}")
+SYMBOL = os.getenv('BOT_SYMBOL', 'BTCUSDT')
+TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
+CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '')
+DRY_RUN = os.getenv('BOT_DRY_RUN', '') == '1'
+DATA_DIR = Path(os.getenv('BOT_DATA_DIR', '.'))
+STATE_PATH = DATA_DIR / 'ariina_state.json'
+HISTORY_PATH = DATA_DIR / 'ariina_forecasts.csv'
+FIELDS = ['bar_end', 'price', 'direction', 'target', 'cancel', 'regime',
+          'price_30', 'price_60', 'correct_30', 'correct_60']
 
 
-def get_klines(limit=120):
-    url = (
-        "https://api.toobit.com/quote/v1/klines?"
-        + urllib.parse.urlencode({
-            "symbol": SYMBOL,
-            "interval": INTERVAL,
-            "limit": limit
-        })
-    )
-    data = get_json(url)
+def fetch_json(url, payload=None):
+    body = urllib.parse.urlencode(payload).encode() if payload is not None else None
+    last = None
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, data=body,
+                                             headers={'User-Agent': 'AriinaBTC/7.2'})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return json.load(response)
+        except Exception as exc:
+            last = exc
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f'HTTP request failed: {type(last).__name__}')
+
+
+def candles(interval='15m', minimum=100):
+    seconds = {'15m': 900, '1h': 3600, '4h': 14400, '1d': 86400}[interval]
+    url = 'https://api.toobit.com/quote/v1/klines?' + urllib.parse.urlencode(
+        {'symbol': SYMBOL, 'interval': interval, 'limit': 200})
+    data = fetch_json(url)
     if isinstance(data, dict):
-        rows = data.get("data") or data.get("result") or []
-    else:
-        rows = data
-    if not rows or len(rows) < 40:
-        raise RuntimeError(f"Toobit: мало свечей ({len(rows) if rows else 0})")
-    return rows
+        if data.get('code') not in (None, 0, '0', 200, '200'):
+            raise RuntimeError(f'Toobit {interval}: API error')
+        data = data.get('data') or data.get('result') or []
+    if not isinstance(data, list):
+        raise RuntimeError('Unexpected candle response')
+    now = time.time()
+    unique = {}
+    for item in data:
+        if not isinstance(item, (list, tuple)) or len(item) < 6:
+            continue
+        try:
+            t = int(item[0]); t = t // 1000 if t > 10**12 else t
+            row = {'t': t, 'o': float(item[1]), 'h': float(item[2]),
+                   'l': float(item[3]), 'c': float(item[4]), 'v': float(item[5])}
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if t % seconds or t + seconds > now:
+            continue
+        if not all(math.isfinite(row[k]) for k in ('o', 'h', 'l', 'c', 'v')):
+            continue
+        if row['l'] <= 0 or row['v'] < 0 or row['h'] < row['l']:
+            continue
+        if not (row['l'] <= row['o'] <= row['h'] and row['l'] <= row['c'] <= row['h']):
+            continue
+        unique[t] = row
+    result = [unique[t] for t in sorted(unique)]
+    if len(result) < minimum:
+        raise RuntimeError(f'Need {minimum} closed {interval} candles, got {len(result)}')
+    recent = result[-minimum:]
+    if any(b['t'] - a['t'] != seconds for a, b in zip(recent, recent[1:])):
+        raise RuntimeError(f'Gaps in {interval} candles')
+    if now - (recent[-1]['t'] + seconds) > seconds + 300:
+        raise RuntimeError(f'Stale {interval} candles')
+    return result
 
 
-def ema(values, period):
-    v = sum(values[:period]) / period
-    k = 2 / (period + 1)
-    for x in values[period:]:
-        v += (x - v) * k
-    return v
+def ema(values, n):
+    result = sum(values[:n]) / n
+    k = 2 / (n + 1)
+    for value in values[n:]:
+        result += k * (value - result)
+    return result
 
 
-def atr(rows, period=14):
-    tr = []
-    for i in range(1, len(rows)):
-        h, l, pc = float(rows[i][2]), float(rows[i][3]), float(rows[i-1][4])
-        tr.append(max(h - l, abs(h - pc), abs(l - pc)))
-    v = sum(tr[:period]) / period
-    for x in tr[period:]:
-        v = (v * (period - 1) + x) / period
-    return v
+def atr(rows, n=14):
+    tr = [max(b['h'] - b['l'], abs(b['h'] - a['c']), abs(b['l'] - a['c']))
+          for a, b in zip(rows, rows[1:])]
+    result = sum(tr[:n]) / n
+    for x in tr[n:]:
+        result = (result * (n - 1) + x) / n
+    return result
 
 
-def rsi(closes, period=14):
-    changes = [closes[i] - closes[i-1] for i in range(1, len(closes))]
-    gains = sum(max(x, 0) for x in changes[:period]) / period
-    losses = sum(max(-x, 0) for x in changes[:period]) / period
-    for x in changes[period:]:
-        gains = (gains * (period - 1) + max(x, 0)) / period
-        losses = (losses * (period - 1) + max(-x, 0)) / period
-    if gains == losses == 0:
-        return 50.0
-    if losses == 0:
-        return 100.0
-    if gains == 0:
-        return 0.0
-    return 100 / (1 + losses / gains)
+def rsi(values, n=14):
+    changes = [b - a for a, b in zip(values, values[1:])]
+    gain = sum(max(0, x) for x in changes[:n]) / n
+    loss = sum(max(0, -x) for x in changes[:n]) / n
+    for x in changes[n:]:
+        gain = (gain * (n - 1) + max(0, x)) / n
+        loss = (loss * (n - 1) + max(0, -x)) / n
+    if gain == loss == 0: return 50.0
+    if loss == 0: return 100.0
+    return 100 - 100 / (1 + gain / loss)
 
 
-def trend(closes):
-    fast = ema(closes, 12)
-    slow = ema(closes, 26)
-    band = closes[-1] * 0.0003
-    if fast - slow > band and closes[-1] > slow:
-        return 1
-    if slow - fast > band and closes[-1] < slow:
-        return -1
+def efficiency(values, n=16):
+    segment = values[-n-1:]
+    path = sum(abs(b - a) for a, b in zip(segment, segment[1:]))
+    return abs(segment[-1] - segment[0]) / path if path else 0.0
+
+
+def trend(rows):
+    closes = [r['c'] for r in rows]
+    fast, slow = ema(closes, 12), ema(closes, 26)
+    band = max(0.15 * atr(rows), 0.00025 * closes[-1])
+    if fast - slow > band and closes[-1] > slow and closes[-1] > closes[-5]: return 1
+    if slow - fast > band and closes[-1] < slow and closes[-1] < closes[-5]: return -1
     return 0
 
 
-def body(c):
-    return abs(float(c[4]) - float(c[1]))
+def higher_trends():
+    result = {}
+    for label, tf in [('D1', '1d'), ('H4', '4h'), ('H1', '1h')]:
+        try:
+            result[label] = trend(candles(tf, 40))
+        except Exception as exc:
+            print(f'{label} unavailable: {exc}')
+            result[label] = None
+    return result
 
 
-def upper_wick(c):
-    return float(c[2]) - max(float(c[1]), float(c[4]))
+def name(value):
+    return {1: 'ВВЕРХ', -1: 'ВНИЗ', 0: 'НЕЙТРАЛЬНО', None: 'НЕТ ДАННЫХ'}[value]
 
 
-def lower_wick(c):
-    return min(float(c[1]), float(c[4])) - float(c[3])
+def fmt(value):
+    return f'{value:,.0f}'.replace(',', ' ')
 
 
-def is_bull(c):
-    return float(c[4]) > float(c[1])
+def patterns(rows, volatility):
+    a, b, c = rows[-3:]
+    body = abs(c['c'] - c['o'])
+    span = c['h'] - c['l']
+    upper = c['h'] - max(c['o'], c['c'])
+    lower = min(c['o'], c['c']) - c['l']
+    prior = abs(b['c'] - b['o'])
+    # Context excludes the signal candle itself.
+    context = b['c'] - rows[-7]['c']
+    result = []
+    if span >= 0.5 * volatility and body <= 0.1 * span:
+        result.append(('доджи', 0))
+    if body > 0 and span >= 0.5 * volatility:
+        if lower >= 2.2 * body and upper <= 0.5 * body and context < -volatility:
+            result.append(('молот', 1))
+        if upper >= 2.2 * body and lower <= 0.5 * body and context > volatility:
+            result.append(('падающая звезда', -1))
+    if prior > 0 and body > 1.1 * prior:
+        if b['c'] < b['o'] and c['c'] > c['o'] and c['o'] <= b['c'] and c['c'] >= b['o']:
+            result.append(('бычье поглощение', 1))
+        if b['c'] > b['o'] and c['c'] < c['o'] and c['o'] >= b['c'] and c['c'] <= b['o']:
+            result.append(('медвежье поглощение', -1))
+    if c['h'] < b['h'] and c['l'] > b['l']:
+        result.append(('внутренний бар', 0))
+    if (all(x['c'] > x['o'] for x in (a, b, c)) and
+            a['c'] < b['c'] < c['c']):
+        result.append(('три растущие свечи', 1))
+    if (all(x['c'] < x['o'] for x in (a, b, c)) and
+            a['c'] > b['c'] > c['c']):
+        result.append(('три падающие свечи', -1))
+    return result
 
 
-def is_bear(c):
-    return float(c[4]) < float(c[1])
-
-
-def detect_patterns(rows):
-    pats = []
-    if len(rows) < 12:
-        return pats
-    x, y, z = rows[-3], rows[-2], rows[-1]
-    last = rows[-1]
-    avg_body = sum(body(r) for r in rows[-12:]) / 12
-    avg_vol = sum(float(r[5]) for r in rows[-12:]) / 12
-    vol_ok = float(last[5]) > avg_vol * 1.05
-
-    if (is_bear(y) and is_bull(z)
-            and float(z[4]) >= float(y[1]) and float(z[1]) <= float(y[4])
-            and body(z) > body(y) * 1.05 and vol_ok):
-        pats.append(("Бычье поглощение", 2, 1))
-    elif (is_bull(y) and is_bear(z)
-          and float(z[4]) <= float(y[1]) and float(z[1]) >= float(y[4])
-          and body(z) > body(y) * 1.05 and vol_ok):
-        pats.append(("Медвежье поглощение", 2, -1))
-
-    if (lower_wick(z) > body(z) * 1.6 and upper_wick(z) < body(z) * 0.6
-            and body(z) < avg_body * 1.5 and vol_ok):
-        pats.append(("Молот", 2, 1))
-    elif (upper_wick(z) > body(z) * 1.6 and lower_wick(z) < body(z) * 0.6
-          and body(z) < avg_body * 1.5 and vol_ok):
-        pats.append(("Падающая звезда / медвежий пинбар", 2, -1))
-
-    if lower_wick(z) > body(z) * 2.0 and upper_wick(z) < body(z) * 0.4:
-        pats.append(("Бычий пинбар", 2, 1))
-    elif upper_wick(z) > body(z) * 2.0 and lower_wick(z) < body(z) * 0.4:
-        pats.append(("Медвежий пинбар", 2, -1))
-
-    if (is_bull(x) and is_bull(y) and is_bull(z)
-            and float(z[4]) > float(y[4]) > float(x[4])
-            and body(z) > avg_body * 0.6 and vol_ok):
-        pats.append(("Три белых солдата", 2, 1))
-    elif (is_bear(x) and is_bear(y) and is_bear(z)
-          and float(z[4]) < float(y[4]) < float(x[4])
-          and body(z) > avg_body * 0.6 and vol_ok):
-        pats.append(("Три чёрные вороны", 2, -1))
-
-    if (is_bear(x) and body(y) < avg_body * 0.5 and is_bull(z)
-            and float(z[4]) > (float(x[1]) + float(x[4])) / 2):
-        pats.append(("Утренняя звезда", 3, 1))
-    elif (is_bull(x) and body(y) < avg_body * 0.5 and is_bear(z)
-          and float(z[4]) < (float(x[1]) + float(x[4])) / 2):
-        pats.append(("Вечерняя звезда", 3, -1))
-
-    if body(z) < avg_body * 0.15:
-        pats.append(("Доджи", 1, 0))
-
-    seen = set()
-    unique = []
-    for p in pats:
-        if p[0] not in seen:
-            seen.add(p[0])
-            unique.append(p)
-    return unique
-
-
-def stop_heatmap(rows, price, atr_val, bins=12):
-    if len(rows) < 20:
-        return [], []
-    highs = [float(r[2]) for r in rows[-30:]]
-    lows = [float(r[3]) for r in rows[-30:]]
-
-    def cluster(levels, price_ref, above=True):
-        if not levels:
-            return []
-        min_v, max_v = min(levels), max(levels)
-        if max_v <= min_v:
-            return []
-        step = (max_v - min_v) / bins
-        buckets = [0] * bins
-        for lv in levels:
-            idx = min(max(int((lv - min_v) / step), 0), bins - 1)
-            buckets[idx] += 1
-        zones = []
-        for i, cnt in enumerate(buckets):
-            if cnt >= 2:
-                mid = min_v + (i + 0.5) * step
-                if abs(mid - price_ref) < atr_val * 0.4:
-                    continue
-                if above and mid > price_ref:
-                    zones.append((mid, cnt))
-                elif not above and mid < price_ref:
-                    zones.append((mid, cnt))
-        zones.sort(key=lambda t: t[1], reverse=True)
-        return zones[:3]
-
-    return cluster(highs, price, True), cluster(lows, price, False)
-
-
-def volume_anomalies(rows, price, atr_val):
-    if len(rows) < 20:
-        return []
-    vols = [float(r[5]) for r in rows[-24:]]
-    avg = sum(vols) / len(vols) if vols else 1
-    anomalies = []
-    for r in rows[-24:]:
-        if float(r[5]) > avg * 2.5:
-            mid = (float(r[2]) + float(r[3])) / 2
-            dist_atr = abs(mid - price) / atr_val if atr_val > 0 else 0
-            anomalies.append((mid, dist_atr))
-    if not anomalies:
-        return []
-    anomalies.sort(key=lambda x: x[0])
-    clustered = []
-    cur = [anomalies[0]]
-    for a in anomalies[1:]:
-        if abs(a[0] - cur[-1][0]) / price < 0.002:
-            cur.append(a)
-        else:
-            avg_mid = sum(x[0] for x in cur) / len(cur)
-            avg_dist = sum(x[1] for x in cur) / len(cur)
-            clustered.append((avg_mid, avg_dist))
-            cur = [a]
-    avg_mid = sum(x[0] for x in cur) / len(cur)
-    avg_dist = sum(x[1] for x in cur) / len(cur)
-    clustered.append((avg_mid, avg_dist))
-    return clustered[:3]
-
-
-def make_report():
-    rows = get_klines(120)
-    closes = [float(x[4]) for x in rows]
+def analyze(rows, higher):
+    closes = [x['c'] for x in rows]
     price = closes[-1]
-    a15 = atr(rows)
-    if a15 <= 0:
-        raise RuntimeError("ATR=0")
-
-    t_1h = trend(closes[-40:]) if len(closes) >= 40 else 0
-    t_4h = trend(closes[-80:]) if len(closes) >= 80 else 0
-    t_15m = trend(closes)
-
-    trend_agreement = 0
-    if t_1h == t_4h == t_15m and t_15m != 0:
-        trend_agreement = 1
-    elif t_1h == t_4h and t_15m == 0:
-        trend_agreement = 0.5
-    elif t_1h == t_4h and t_15m != t_1h:
-        trend_agreement = -0.5
-
-    score = t_1h * 3.0 + t_4h * 2.5 + t_15m * 2.0 + trend_agreement * 1.5
-
-    momentum = price / closes[-5] - 1 if len(closes) >= 5 else 0.0
-    if momentum > 0.0025:
-        score += 1.2
-    elif momentum < -0.0025:
-        score -= 1.2
-
+    volatility = atr(rows)
+    if volatility <= 0:
+        raise RuntimeError('ATR=0')
+    fast, slow = ema(closes, 12), ema(closes, 26)
     r = rsi(closes)
-    if r >= 58:
-        score += 0.8
-    elif r <= 42:
-        score -= 0.8
-
-    patterns = detect_patterns(rows)
-    pat_score = sum(p[1] * p[2] for p in patterns if p[2] != 0)
-    score += pat_score * 1.5
-
-    vol_1h = sum(float(x[5]) for x in rows[-4:])
-    vol_prev = sum(float(x[5]) for x in rows[-8:-4]) if len(rows) >= 8 else vol_1h
-    vol_ratio = vol_1h / vol_prev if vol_prev > 0 else 1.0
-
-    low_volume = vol_ratio < 0.30
-    if low_volume:
-        score *= 0.55
-
-    shock = abs(momentum) >= 0.015 or vol_ratio >= 4.0
-    if shock:
-        score *= 0.75
-
+    er = efficiency(closes)
+    delta1 = (price / closes[-5] - 1) * 100
+    delta4 = (price / closes[-17] - 1) * 100
+    support = min(x['l'] for x in rows[-9:-1])
+    resistance = max(x['h'] for x in rows[-9:-1])
+    vol1 = sum(x['v'] for x in rows[-4:])
+    vol0 = sum(x['v'] for x in rows[-8:-4])
+    ratio = vol1 / vol0 if vol0 > 0 else None
     direction = 0
-    if score >= 5.5:
+    if fast - slow > 0.25 * volatility and price > slow and delta1 > 0.1 and delta4 > 0:
         direction = 1
-    elif score <= -5.5:
+    elif slow - fast > 0.25 * volatility and price < slow and delta1 < -0.1 and delta4 < 0:
         direction = -1
-    elif score >= 3.0 and patterns:
-        direction = 1
-    elif score <= -3.0 and patterns:
-        direction = -1
-
-    if direction != 0 and t_15m != 0 and t_15m != direction:
-        if abs(score) < 7.5:
-            direction = 0
-            score *= 0.6
-
-    if direction != 0 and not patterns and abs(score) < 6.5:
+    if er < 0.25:
         direction = 0
-
-    if low_volume:
+    dominant = 0
+    if higher['H1'] == higher['H4'] and higher['H1'] in (-1, 1):
+        dominant = higher['H1']
+    if direction and (higher['H1'] is None or higher['H4'] is None or
+                      higher['H1'] == -direction or higher['H4'] == -direction):
         direction = 0
-
-    if direction > 0:
-        strength = "высокая" if abs(score) >= 7.5 and patterns and not shock else "умеренная"
-    elif direction < 0:
-        strength = "высокая" if abs(score) >= 7.5 and patterns and not shock else "умеренная"
-    else:
-        strength = "низкая"
-
-    move = max(a15 * math.sqrt(3), price * 0.0012)
-    projected = price + direction * move * min(abs(score) / 8.0, 1.0)
-
-    recent = rows[-8:]
-    support = min(float(x[3]) for x in recent)
-    resistance = max(float(x[2]) for x in recent)
-
-    if direction > 0:
-        projected = max(projected, resistance + move * 0.15)
-        low = price - move * 0.5
-        high = projected + move * 0.3
-    elif direction < 0:
-        projected = min(projected, support - move * 0.15)
-        high = price + move * 0.5
-        low = projected - move * 0.3
-    else:
-        recent6 = rows[-6:]
-        low = min(float(x[3]) for x in recent6)
-        high = max(float(x[2]) for x in recent6)
-        projected = price
-
-    stops_above, stops_below = stop_heatmap(rows, price, a15)
-    vol_anom = volume_anomalies(rows, price, a15)
-
+    pats = patterns(rows, volatility)
+    bull = any(side == 1 for _, side in pats)
+    bear = any(side == -1 for _, side in pats)
+    # Doji/inside bar never independently validate a direction.
+    prev_close = rows[-2]['c']
+    breakout_up = price > resistance and prev_close <= resistance
+    breakout_down = price < support and prev_close >= support
+    avg_vol = sum(x['v'] for x in rows[-21:-1]) / 20
+    vol_confirm = avg_vol > 0 and rows[-1]['v'] >= 1.5 * avg_vol
+    event = ('ПРОБОЙ ВВЕРХ' if breakout_up and bull and vol_confirm and dominant != -1
+             else 'ПРОБОЙ ВНИЗ' if breakout_down and bear and vol_confirm and dominant != 1
+             else None)
+    shock = abs(delta1) >= 1.2 or (ratio is not None and ratio >= 3)
+    # Explicitly avoid presenting the trend as a fresh entry after an extended move.
+    stretched = abs(price - slow) > 2.0 * volatility or (direction == 1 and r >= 75) or (direction == -1 and r <= 25)
+    if stretched:
+        direction = 0
+    # A shock is not a sideways regime.
+    regime = ('низкая направленность / возможный боковик' if er < 0.25
+              else 'направленное движение или переход')
+    move = volatility * math.sqrt(2)
+    target = price + direction * move if direction else None
+    cancel = price - direction * move if direction else None
+    bar_end = rows[-1]['t'] + 900
     now = datetime.now(MSK)
-    until = now + timedelta(minutes=45)
-
-    def lab(d):
-        return "ВВЕРХ" if d > 0 else ("ВНИЗ" if d < 0 else "БОКОВИК")
-
-    def money(v):
-        return f"{v:,.0f}".replace(",", " ")
-
-    lines = [
-        "АРИИНА | BTC/USDT (Toobit)",
-        "НАПРАВЛЕНИЕ НА 30–60 МИН (v6.3 — 15м)",
-        "",
-        f"Составлен: {now:%d.%m %H:%M} МСК | до {until:%H:%M} МСК",
-        f"Цена: {money(price)} USDT",
-        "",
-        f"ОСНОВНОЕ НАПРАВЛЕНИЕ: {lab(direction)} | сила: {strength}",
-    ]
-
-    if direction != 0:
-        lines.append(f"Ориентир: {money(projected)} USDT")
-        lines.append(f"Рабочий диапазон: {money(low)} – {money(high)} USDT")
+    lines = [f'АРИИНА BTC | {SYMBOL} | v7.2',
+             f'{now:%d.%m.%Y %H:%M} МСК | свеча закрыта {datetime.fromtimestamp(bar_end, MSK):%H:%M}',
+             f'Цена: {price:,.2f} USDT',
+             f'D1 {name(higher["D1"])} | H4 {name(higher["H4"])} | H1 {name(higher["H1"])}',
+             f'ОСНОВНОЙ ТРЕНД: {name(dominant)} | УКЛОН 30–60м: {name(direction)}',
+             f'Режим: {regime}',
+             f'Поддержка: {fmt(support)} | сопротивление: {fmt(resistance)}',
+             f'Изменение 1ч {delta1:+.2f}% | 4ч {delta4:+.2f}%',
+             f'EMA12 {fmt(fast)} | EMA26 {fmt(slow)} | RSI14 {r:.1f}',
+             f'ATR15м {volatility:.1f} | ER {er:.2f}',
+             f'Объём 1ч {vol1:.2f} BTC' + (f' ({ratio:.2f}x предыдущего)' if ratio is not None else ''),
+             'Паттерны: ' + (', '.join(p for p, _ in pats) if pats else 'нет')]
+    if direction:
+        lines.append(f'Условная цель: {fmt(target)} | отмена: {fmt(cancel)}')
     else:
-        lines.append(f"Ближайший диапазон: {money(support)} – {money(resistance)} USDT")
-
-    lines += [
-        "",
-        "КЛЮЧЕВЫЕ ЗОНЫ:",
-        f"  Сопротивление: ≈ {money(resistance)}",
-        f"  Поддержка: ≈ {money(support)}",
-    ]
-
-    if stops_above or stops_below:
-        lines.append("")
-        lines.append("ТЕПЛОВАЯ КАРТА СТОПОВ:")
-        for z, cnt in stops_above:
-            lines.append(f"  ↑ Стопы шортов: ≈ {money(z)} (касаний: {cnt})")
-        for z, cnt in stops_below:
-            lines.append(f"  ↓ Стопы лонгов: ≈ {money(z)} (касаний: {cnt})")
-
-    if vol_anom:
-        lines.append("")
-        lines.append("ОБЪЁМНЫЕ АНОМАЛИИ:")
-        for v, dist in vol_anom:
-            side = "выше" if v > price else "ниже"
-            lines.append(f"  {money(v)} ({side} цены, {dist:.1f} ATR)")
-
-    lines.append("")
-    lines.append("СЦЕНАРИИ:")
-    if direction > 0:
-        lines.append(f"  Рост: выше {money(resistance)} → цель ≈ {money(projected)}")
-        lines.append(f"  Отмена: ниже {money(support)}")
-    elif direction < 0:
-        lines.append(f"  Падение: ниже {money(support)} → цель ≈ {money(projected)}")
-        lines.append(f"  Отмена: выше {money(resistance)}")
-    else:
-        lines.append(f"  Боковик между {money(support)} и {money(resistance)}")
-
-    if patterns:
-        lines.append("")
-        lines.append("Паттерны 15м: " + "; ".join(
-            f"{p[0]} (сила {p[1]})" if p[2] != 0 else p[0] for p in patterns
-        ))
-    else:
-        lines.append("")
-        lines.append("Паттерны 15м: явных нет")
-
-    lines += [
-        "",
-        f"Основания: 1ч {lab(t_1h)}, 4ч {lab(t_4h)}, 15м {lab(t_15m)}; "
-        f"RSI {r:.0f}, Δ≈1ч {momentum*100:+.2f}%, объём {vol_1h:.1f} BTC ({vol_ratio:.1f}×)",
-        f"ATR(15м): {a15:.1f} USDT",
-    ]
-
-    if trend_agreement >= 1:
-        lines.append("✓ Все таймфреймы согласны — сигнал усилен.")
-    elif trend_agreement <= -0.5:
-        lines.append("⚠ Таймфреймы конфликтуют — сигнал ослаблен.")
-
-    if low_volume:
-        lines.append("")
-        lines.append("⚠ Низкий объём — сигнал ослаблен.")
+        lines.append('Нет подтверждённого направления. Следить за пробоем диапазона.')
+    if stretched:
+        lines.append('⚠ Движение растянуто относительно EMA/ATR или RSI в крайней зоне: риск запоздалого сигнала.')
+    if dominant and (higher['D1'] == -dominant):
+        lines.append('⚠ Дневной тренд против H1/H4: конфликт старших масштабов.')
+    if event:
+        lines.append(f'⚠ СОБЫТИЕ: {event}, объём и свечной паттерн подтвердили пробой; продолжение не гарантировано.')
     if shock:
-        lines.append("")
-        lines.append("⚠ Резкое движение / аномальный объём — надёжность снижена.")
+        lines.append('⚠ АНОМАЛИЯ: сильное движение/объём, направление следующей свечи неизвестно.')
+    lines.append('Карта реальных стопов и ликвидаций НЕ подключена. Уровни основаны на свечах.')
+    lines.append('Статистический сценарий, не гарантия и не торговая команда.')
+    return '\n'.join(lines), {'bar_end': bar_end, 'price': price, 'direction': direction,
+                                'target': target, 'cancel': cancel, 'regime': regime,
+                                'event': event, 'shock': shock}
 
-    lines += [
-        "",
-        "Данные: Toobit public API. Не гарантия и не торговая команда."
-    ]
 
-    return "\n".join(lines)
+def read_json(path):
+    try:
+        with path.open(encoding='utf-8') as file:
+            data = json.load(file)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.ariina_', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_history():
+    if not HISTORY_PATH.exists():
+        return []
+    with HISTORY_PATH.open(encoding='utf-8', newline='') as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames != FIELDS:
+            raise RuntimeError('Forecast history format differs; preserve old file and migrate')
+        return list(reader)
+
+
+def save_history(rows):
+    import io
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=FIELDS)
+    writer.writeheader()
+    writer.writerows(rows[-1000:])
+    atomic_write(HISTORY_PATH, out.getvalue())
+
+
+def evaluate(history, rows):
+    by_end = {r['t'] + 900: r['c'] for r in rows}
+    for record in history:
+        t = int(record['bar_end'])
+        p = float(record['price'])
+        d = int(record['direction'])
+        for minutes in (30, 60):
+            field = f'price_{minutes}'
+            if record[field]:
+                continue
+            actual = by_end.get(t + minutes * 60)
+            if actual is None:
+                continue
+            record[field] = f'{actual:.2f}'
+            # Neutral means no meaningful move beyond 0.08%; threshold is provisional.
+            actual_direction = 1 if actual > p * 1.0008 else (-1 if actual < p * 0.9992 else 0)
+            record[f'correct_{minutes}'] = '1' if actual_direction == d else '0'
+
+
+def stats(history):
+    lines = []
+    for minutes in (30, 60):
+        valid = [r for r in history if r[f'correct_{minutes}'] in ('0', '1')]
+        if len(valid) < 30:
+            lines.append(f'История {minutes}м: {len(valid)} оценок, пока мало данных.')
+        else:
+            wins = sum(r[f'correct_{minutes}'] == '1' for r in valid)
+            lines.append(f'История {minutes}м: {wins}/{len(valid)} ({wins/len(valid):.0%}) совпадений; '
+                         'сигналы могут пересекаться по времени.')
+    return '\n'.join(lines)
+
+
+def send(message):
+    if DRY_RUN:
+        print(message)
+        return
+    if not TOKEN or not CHAT_ID:
+        raise RuntimeError('Telegram secrets missing')
+    url = f'https://api.telegram.org/bot{TOKEN}/sendMessage'
+    result = fetch_json(url, {'chat_id': CHAT_ID, 'text': message})
+    if not result.get('ok'):
+        raise RuntimeError('Telegram rejected message')
 
 
 def main():
-    """Один запуск = один анализ = одно сообщение. Без бесконечного цикла."""
-    print("Ариина v6.3: одиночный запуск.")
-    try:
-        report = make_report()
-        send_telegram(report)
-        print("Отчёт отправлен.")
-    except Exception as e:
-        print("Ошибка:", e)
-        try:
-            send_telegram(f"⚠ Ариина: ошибка анализа\n{e}")
-        except Exception:
-            pass
+    rows = candles()
+    higher = higher_trends()
+    report, forecast = analyze(rows, higher)
+    bar_end = forecast['bar_end']
+    state = read_json(STATE_PATH)
+    history = read_history()
+    evaluate(history, rows)
+    if not any(r['bar_end'] == str(bar_end) for r in history):
+        history.append({
+            'bar_end': str(bar_end), 'price': f'{forecast["price"]:.2f}',
+            'direction': str(forecast['direction']),
+            'target': '' if forecast['target'] is None else f'{forecast["target"]:.2f}',
+            'cancel': '' if forecast['cancel'] is None else f'{forecast["cancel"]:.2f}',
+            'regime': forecast['regime'], 'price_30': '', 'price_60': '',
+            'correct_30': '', 'correct_60': ''})
+    slot = bar_end // 1800
+    regular = bar_end % 1800 == 0 and state.get('regular_slot') != slot
+    # Alert only on a NEW confirmed breakout; shock by itself is not a new pattern.
+    event_key = f'{bar_end}:{forecast["event"]}' if forecast['event'] else None
+    alert = bool(event_key and state.get('last_event') != event_key and
+                 bar_end - int(state.get('last_alert_bar', 0)) >= 7200)
+    if regular or alert:
+        message = report + '\n' + stats(history)
+        if alert and not regular:
+            message = '⚠ ВНЕОЧЕРЕДНОЕ СОБЫТИЕ\n' + message
+        send(message)
+        if regular:
+            state['regular_slot'] = slot
+        if alert:
+            state['last_alert_bar'] = bar_end
+            state['last_event'] = event_key
+    else:
+        print('15m analysis done, no scheduled report/alert.')
+    if not DRY_RUN:
+        # NOTE: Persistence must be configured by the workflow/host.
+        save_history(history)
+        atomic_write(STATE_PATH, json.dumps(state, ensure_ascii=False))
+    else:
+        print('DRY_RUN: no files modified, no Telegram message sent.')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
