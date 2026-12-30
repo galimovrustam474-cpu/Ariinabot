@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Ariina BTC v8.4
+"""Ariina BTC v8.5
 Python 3.11+, standard library only.
 Toobit public OHLCV -> analytical scenarios -> Telegram.
-Persistent state remains in ariina_v83_state.json to preserve v8.3 history.
+Persistent state remains in ariina_v83_state.json to preserve v8.3/v8.4 history.
+
+Changes in v8.5:
+  - Regular report is no longer tied to a fixed 30-minute slot.
+  - A report is sent at most once per 30 minutes, measured from the last
+    successful delivery (last_regular_sent_at).
+  - If GitHub schedules the workflow rarely, the bot sends one report
+    instead of silently skipping everything.
+  - Fully backwards compatible with ariina_v83_state.json.
 
 Environment:
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -23,8 +31,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-VERSION = "8.4"
-USER_AGENT = "AriinaBTC/8.4"
+VERSION = "8.5"
+USER_AGENT = "AriinaBTC/8.5"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GH_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
@@ -38,7 +46,7 @@ SYMBOL = "BTCUSDT"
 # IMPORTANT: same path as v8.3. Never change this for an in-place upgrade.
 STATE_PATH = "ariina_v83_state.json"
 MAX_PREDICTIONS = 1000
-REGULAR_INTERVAL = 1800       # one regular report per 30-minute slot
+REGULAR_INTERVAL = 1800       # minimum seconds between regular reports (30 minutes)
 FORECAST_MINUTES = 30         # only the requested 30-minute evaluation horizon
 CANDLE_SECONDS = 900
 CANDLE_STALE_GRACE = 1140     # 15m candle close + 4 minutes
@@ -275,11 +283,12 @@ def build_report(r15: list[dict], r1: list[dict],
 
 
 def default_state() -> dict:
-    return {"predictions": [], "sent": {}, "last_regular_slot": None, "stats": {}}
+    return {"predictions": [], "sent": {}, "last_regular_slot": None,
+            "last_regular_sent_at": 0, "stats": {}}
 
 
 def normalize_state(raw: Any) -> dict:
-    """Migrate v8.3 state in place; preserve predictions and delivery history."""
+    """Migrate v8.3/v8.4 state in place; preserve predictions and delivery history."""
     state = raw if isinstance(raw, dict) else {}
     if not isinstance(state.get("predictions"), list):
         state["predictions"] = []
@@ -288,6 +297,8 @@ def normalize_state(raw: Any) -> dict:
     if not isinstance(state.get("stats"), dict):
         state["stats"] = {}
     state.setdefault("last_regular_slot", None)
+    if not isinstance(state.get("last_regular_sent_at"), (int, float)):
+        state["last_regular_sent_at"] = 0
     # Retain any unknown legacy keys for forward compatibility.
     return state
 
@@ -342,9 +353,13 @@ def merge_states(remote_raw: dict, local_raw: dict) -> dict:
         if isinstance(value, (int, float)):
             sent[key] = max(float(sent.get(key, 0)), float(value))
     merged["sent"] = sent
-    a, b = remote.get("last_regular_slot"), local.get("last_regular_slot")
-    if b is not None and (a is None or int(b) > int(a)):
-        merged["last_regular_slot"] = b
+    # Keep the newest regular-report marker across both versions.
+    a_slot, b_slot = remote.get("last_regular_slot"), local.get("last_regular_slot")
+    if b_slot is not None and (a_slot is None or int(b_slot) > int(a_slot)):
+        merged["last_regular_slot"] = b_slot
+    a_sent = int(remote.get("last_regular_sent_at") or 0)
+    b_sent = int(local.get("last_regular_sent_at") or 0)
+    merged["last_regular_sent_at"] = max(a_sent, b_sent)
     recompute_stats(merged)
     return merged
 
@@ -494,9 +509,16 @@ def main() -> None:
         return
 
     message += "\n" + stats_text(state)
-    slot = bar_end // REGULAR_INTERVAL
-    due = state.get("last_regular_slot") != slot
+
+    # v8.5: regular report cadence is measured from the last successful delivery,
+    # not from a fixed clock slot. This makes rare GitHub schedules safe and
+    # frequent external triggers (cron-job.org) behave predictably.
+    now_ts = int(time.time())
+    last_sent = int(state.get("last_regular_sent_at") or 0)
+    due = (now_ts - last_sent) >= REGULAR_INTERVAL
     alert = strong and not due
+
+    # Deduplication key still anchored to bar_end so the same snapshot is never sent twice.
     message_key = ("manual:" if MANUAL else "regular:" if due else "alert:") + str(bar_end)
     send_now = MANUAL or ((due or alert) and message_key not in state["sent"])
 
@@ -508,13 +530,13 @@ def main() -> None:
         })
 
     # Send first, then commit delivery marker and state. A Telegram failure must not
-    # consume the regular slot or mark a message as delivered.
+    # consume the regular cadence or mark a message as delivered.
     if send_now:
         prefix = "РУЧНОЙ ЗАПУСК\n" if MANUAL else "⚠ ВНЕОЧЕРЕДНОЙ СИЛЬНЫЙ ПАТТЕРН\n" if alert else ""
         telegram(prefix + message)
         state["sent"][message_key] = int(time.time())
         if due and not MANUAL:
-            state["last_regular_slot"] = slot
+            state["last_regular_sent_at"] = now_ts
 
     cutoff = time.time() - 7 * 86400
     state["sent"] = {k: v for k, v in state["sent"].items()
