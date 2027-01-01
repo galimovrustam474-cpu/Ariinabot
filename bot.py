@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Ariina BTC v8.5
+"""Ariina BTC v8.5.1
 Python 3.11+, standard library only.
 Toobit public OHLCV -> analytical scenarios -> Telegram.
-Persistent state remains in ariina_v83_state.json to preserve v8.3/v8.4 history.
+Persistent state remains in ariina_v83_state.json to preserve v8.3/v8.4/v8.5 history.
 
-Changes in v8.5:
-  - Regular report is no longer tied to a fixed 30-minute slot.
-  - A report is sent at most once per 30 minutes, measured from the last
-    successful delivery (last_regular_sent_at).
-  - If GitHub schedules the workflow rarely, the bot sends one report
-    instead of silently skipping everything.
-  - Fully backwards compatible with ariina_v83_state.json.
+Changes in v8.5.1:
+  - workflow_dispatch is no longer treated as a manual run.
+    External triggers from cron-job.org now count as regular runs.
+  - Regular report cadence: at most once per 30 minutes (with 3-minute
+    tolerance for scheduler jitter), measured from last_regular_sent_at.
+  - Manual mode is now only enabled explicitly via BOT_MANUAL=1.
 
 Environment:
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -31,14 +30,14 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-VERSION = "8.5"
-USER_AGENT = "AriinaBTC/8.5"
+VERSION = "8.5.1"
+USER_AGENT = "AriinaBTC/8.5.1"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GH_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 REPO = os.getenv("GITHUB_REPOSITORY", "").strip()
 BRANCH = os.getenv("GITHUB_REF_NAME", "main").strip()
-MANUAL = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" or os.getenv("BOT_MANUAL") == "1"
+MANUAL = os.getenv("BOT_MANUAL") == "1"
 DRY = os.getenv("BOT_DRY_RUN") == "1"
 MSK = timezone(timedelta(hours=3))
 SYMBOL = "BTCUSDT"
@@ -47,6 +46,7 @@ SYMBOL = "BTCUSDT"
 STATE_PATH = "ariina_v83_state.json"
 MAX_PREDICTIONS = 1000
 REGULAR_INTERVAL = 1800       # minimum seconds between regular reports (30 minutes)
+REGULAR_TOLERANCE = 180       # 3-minute tolerance for cron-job.org jitter
 FORECAST_MINUTES = 30         # only the requested 30-minute evaluation horizon
 CANDLE_SECONDS = 900
 CANDLE_STALE_GRACE = 1140     # 15m candle close + 4 minutes
@@ -275,7 +275,6 @@ def build_report(r15: list[dict], r1: list[dict],
     ]
     if (td == -1 or t4 == -1) and t15 == 1:
         lines.insert(8, "ВНИМАНИЕ: краткосрочный рост идёт против старшего снижения.")
-    # Alerts are deliberately rare; they do not replace regular reports.
     strong = (direction != 0 and not stretched and volume_ratio >= 1.2 and
               t1 == direction and t4 in (0, direction) and
               any(d == direction and strength >= 2 for _, d, strength in pats))
@@ -288,7 +287,7 @@ def default_state() -> dict:
 
 
 def normalize_state(raw: Any) -> dict:
-    """Migrate v8.3/v8.4 state in place; preserve predictions and delivery history."""
+    """Migrate v8.3/v8.4/v8.5 state in place; preserve predictions and delivery history."""
     state = raw if isinstance(raw, dict) else {}
     if not isinstance(state.get("predictions"), list):
         state["predictions"] = []
@@ -299,7 +298,6 @@ def normalize_state(raw: Any) -> dict:
     state.setdefault("last_regular_slot", None)
     if not isinstance(state.get("last_regular_sent_at"), (int, float)):
         state["last_regular_sent_at"] = 0
-    # Retain any unknown legacy keys for forward compatibility.
     return state
 
 
@@ -344,7 +342,6 @@ def merge_states(remote_raw: dict, local_raw: dict) -> dict:
         t = int(prediction["t"])
         old = by_time.setdefault(t, {})
         for key, value in prediction.items():
-            # Never overwrite a completed evaluation with a missing/stale value.
             if key not in old or key.startswith(("correct_at_", "target_hit_at_", "evaluated_at_")):
                 old[key] = value
     merged["predictions"] = sorted(by_time.values(), key=lambda p: int(p["t"]))[-MAX_PREDICTIONS:]
@@ -353,7 +350,6 @@ def merge_states(remote_raw: dict, local_raw: dict) -> dict:
         if isinstance(value, (int, float)):
             sent[key] = max(float(sent.get(key, 0)), float(value))
     merged["sent"] = sent
-    # Keep the newest regular-report marker across both versions.
     a_slot, b_slot = remote.get("last_regular_slot"), local.get("last_regular_slot")
     if b_slot is not None and (a_slot is None or int(b_slot) > int(a_slot)):
         merged["last_regular_slot"] = b_slot
@@ -392,7 +388,6 @@ def save_state(state: dict, sha: str | None) -> None:
 
 
 def recompute_stats(state: dict) -> None:
-    """Separate directional accuracy, neutral accuracy, coverage and target hits."""
     evaluated = [p for p in state["predictions"]
                  if "correct_at_30" in p and isinstance(p.get("correct_at_30"), bool)]
     directional = [p for p in evaluated if p.get("direction") in (-1, 1)]
@@ -411,7 +406,6 @@ def recompute_stats(state: dict) -> None:
 
 
 def evaluate(state: dict, rows: list[dict]) -> None:
-    """Evaluate only after two complete future 15m candles have closed."""
     by_start = {r["t"]: r for r in rows}
     for prediction in state["predictions"]:
         if "correct_at_30" in prediction:
@@ -467,7 +461,6 @@ def telegram(message: str) -> bool:
         return True
     if not TOKEN or not CHAT:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
-    # Telegram text limit is 4096 characters. Split at line boundaries.
     chunks: list[str] = []
     current = ""
     for line in message.splitlines():
@@ -492,7 +485,6 @@ def telegram(message: str) -> bool:
 
 
 def main() -> None:
-    # Pull all market data before mutating state.
     r15 = fetch_candles("15m", 900, 130)
     r1 = fetch_candles("1h", 3600, 40)
     r4 = fetch_candles("4h", 14400, 40)
@@ -502,7 +494,6 @@ def main() -> None:
     evaluate(state, r15)
     message, direction, strong, bar_end, price, target, _ = build_report(r15, r1, r4, rd)
 
-    # A late run should not send an obsolete report, but still persist completed evaluations.
     if time.time() - bar_end > CANDLE_STALE_GRACE:
         print("Stale market snapshot; report skipped.")
         save_state(state, sha)
@@ -510,15 +501,13 @@ def main() -> None:
 
     message += "\n" + stats_text(state)
 
-    # v8.5: regular report cadence is measured from the last successful delivery,
-    # not from a fixed clock slot. This makes rare GitHub schedules safe and
-    # frequent external triggers (cron-job.org) behave predictably.
+    # v8.5.1: external workflow_dispatch from cron-job.org is regular.
+    # 3-minute tolerance protects against scheduler jitter.
     now_ts = int(time.time())
     last_sent = int(state.get("last_regular_sent_at") or 0)
-    due = (now_ts - last_sent) >= REGULAR_INTERVAL
+    due = (now_ts - last_sent) >= (REGULAR_INTERVAL - REGULAR_TOLERANCE)
     alert = strong and not due
 
-    # Deduplication key still anchored to bar_end so the same snapshot is never sent twice.
     message_key = ("manual:" if MANUAL else "regular:" if due else "alert:") + str(bar_end)
     send_now = MANUAL or ((due or alert) and message_key not in state["sent"])
 
@@ -529,8 +518,6 @@ def main() -> None:
             "created_at": int(time.time())
         })
 
-    # Send first, then commit delivery marker and state. A Telegram failure must not
-    # consume the regular cadence or mark a message as delivered.
     if send_now:
         prefix = "РУЧНОЙ ЗАПУСК\n" if MANUAL else "⚠ ВНЕОЧЕРЕДНОЙ СИЛЬНЫЙ ПАТТЕРН\n" if alert else ""
         telegram(prefix + message)
