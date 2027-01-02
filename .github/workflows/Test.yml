@@ -4,9 +4,14 @@ name: Python Test
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
       - name: Get files
         uses: actions/checkout@v4
@@ -16,18 +21,30 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Check Python syntax
-        run: python -m py_compile Toobitcheck.py
+      - name: Check v8.3 syntax
+        run: python -m py_compile ariina_v83.py
 
-      - name: Check Toobit instruments
+      - name: Test v8.3 calculations
         run: |
           python - <<'PY'
-          import Toobitcheck as bot
+          import ariina_v83 as bot
 
-          symbols = bot.available_symbols()
-          print("Toobit API responded")
-          for name, symbol in bot.MARKETS:
-              status = "FOUND" if symbol in symbols else "NOT FOUND"
-              print(name, symbol, status)
+          r15 = bot.fetch_candles('15m', 900, 130)
+          r1 = bot.fetch_candles('1h', 3600)
+          r4 = bot.fetch_candles('4h', 14400)
+          rd = bot.fetch_candles('1d', 86400)
+
+          message, direction, strong, bar_end, price, target = bot.report(
+              r15, r1, r4, rd
+          )
+
+          assert message
+          assert direction in (-1, 0, 1)
+          assert price > 0
+          assert bar_end > 0
+
+          print(message)
+          print('ARIINA V8.3 TEST PASSED')
           PY
+
 
